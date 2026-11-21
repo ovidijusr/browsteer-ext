@@ -412,3 +412,119 @@ input[role="switch"]:disabled { opacity: .5; cursor: default; }
   .flow { grid-template-columns: minmax(0, 560px); gap: 32px; padding: 40px 20px; }
   .figure { position: static; margin-top: 0; }
 }
+
+/* ── YOLO mode ─────────────────────────────────────────────────────────── */
+/* One signature: yellow-and-black hazard tape, on every surface while YOLO is on.
+   One danger red that stays saturated in both themes, with white text on it. */
+:root { --yolo: #b3261e; --yolo-ink: #fff; --tape: repeating-linear-gradient(-45deg, #f5c400 0 7px, #16181d 7px 14px); }
+@media (prefers-color-scheme: dark) { :root { --yolo: #c42b22; } }
+[data-tone="yolo"] { --tone: var(--yolo); --tone-bg: var(--danger-bg); }
+.state-bar[data-tone="yolo"] { height: 6px; background: var(--tape); }
+#regen { white-space: nowrap; }
+
+/* The one "turn off" button: solid red, white text, same label everywhere. */
+.btn.yc-off, .btn.danger.yolo-off { background: var(--yolo); border-color: var(--yolo); color: var(--yolo-ink); font-weight: 700; }
+.btn.yc-off:hover { filter: brightness(1.08); }
+
+.yc-state { margin-left: auto; padding: 2px 10px; border-radius: 999px; background: var(--sunk); color: var(--muted); font: 650 12.5px/20px var(--sans); }
+.yc[data-on="true"] .yc-state { background: var(--yolo); color: var(--yolo-ink); }
+.yc-table { width: 100%; margin-top: 12px; table-layout: fixed; border-collapse: separate; border-spacing: 0; font-size: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.yc-table col.c1 { width: 21%; } .yc-table col.c2 { width: 35%; } .yc-table col.c3 { width: 44%; }
+.yc-table th, .yc-table td { padding: 10px 12px; text-align: left; vertical-align: top; border-top: 1px solid var(--line); }
+.yc-table thead th { border-top: 0; color: var(--muted); font-size: 12.5px; font-weight: 650; background: var(--sunk); }
+.yc-table tbody th { font-weight: 600; color: var(--ink-2); }
+.yc-table td { color: var(--ink-2); }
+.yc-table .yc-y { color: var(--danger); font-weight: 500; background: color-mix(in srgb, var(--danger-bg) 55%, var(--surface)); }
+.yc-table thead .yc-y { font-weight: 700; }
+.yc-table tfoot td { padding: 12px; border-top: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line)); background: var(--danger-bg); color: var(--ink); font-weight: 500; }
+.yc-table tfoot td { display: table-cell; }
+.yc-table tfoot td > span { vertical-align: middle; }
+.yc-table tfoot [data-icon] { display: inline-grid; margin-right: 8px; color: var(--danger); vertical-align: -3px; }
+.yc-table thead .yc-y { color: var(--danger); background: var(--danger-bg); }
+.yc[data-on="true"] .yc-table td:not(.yc-y) { color: var(--muted); }
+.yc-confirm { margin-top: 16px; }
+.yc-word { padding: 1px 6px; border-radius: 4px; background: var(--sunk); font: 750 13.5px/1.4 var(--sans); letter-spacing: .08em; }
+.yc-input { position: relative; flex: 1; display: flex; }
+.yc-input input { flex: 1; font-family: var(--sans) !important; font-weight: 650; letter-spacing: .06em; padding-right: 36px; }
+.yc-ok { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); color: var(--go); }
+.btn.yc-go { background: var(--sunk); border-color: var(--line); color: var(--muted); }
+.btn.yc-go[data-ready="true"] { background: var(--yolo); border-color: var(--yolo); color: var(--yolo-ink); }
+.btn.yc-go[aria-disabled="true"] { cursor: not-allowed; }
+#yoloHint.error { color: var(--danger); font-weight: 600; }
+.yc-blocked { margin-top: 16px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.yc-blocked h3 { display: flex; align-items: baseline; gap: 8px; margin: 0 0 6px; font-size: 15px; }
+.yc-blocked h3 span { color: var(--danger); font-size: 13px; font-weight: 600; }
+.yc-empty { color: var(--ink-2); font-size: 14px; margin-bottom: 10px; }
+.yc-blocked .sites { margin-bottom: 10px; }
+.yc-live { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 14px; color: var(--muted); font-size: 13px; }
+/* Settings banner: paper card, hazard tape down its left edge. */
+.paused-note { margin: 12px 0 0; padding: 10px 12px; border-radius: 8px; background: var(--sunk); color: var(--ink-2); font-size: 13.5px; }
+.paused-tag { padding: 1px 8px; border-radius: 999px; background: var(--sunk); color: var(--ink-2); font: 650 12px/20px var(--sans); }
+.settings section.paused .choices { opacity: .55; }
+.settings section.paused .choice { cursor: not-allowed; }
+.settings section.paused .choice:has(input:checked) { border: 1px dashed var(--edge); box-shadow: none; }
+.yc-blocked-sub { color: var(--muted); font-size: 13px; margin: -2px 0 10px; }
+.sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+/* Popup: the header turns red, renamed, with hazard tape under it. */
+body.yolo-on.popup .state-bar { display: none; }
+body.yolo-on.popup .top { position: relative; background: var(--yolo); color: var(--yolo-ink); padding-top: 10px; padding-bottom: 14px; margin-bottom: 14px; }
+body.yolo-on.popup .top::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 5px; background: var(--tape); }
+body.yolo-on.popup .top img { background: none; }
+body.yolo-on.popup .top .icon-btn { color: var(--yolo-ink); }
+body.yolo-on.popup .top .icon-btn:hover { background: rgba(255,255,255,.18); }
+
+.yc-since { font-size: 12px; font-weight: 500; opacity: .95; }
+body.yolo-on.popup .actions { flex-direction: column; }
+body.yolo-on.popup .actions .btn { width: 100%; }
+/* Section head: title + one line, with the state pill (off) or Turn off (on) on the right. */
+.yc-top { display: flex; align-items: center; gap: 16px; }
+.yc-title { flex: 1; min-width: 0; }
+.yc-title h2 { margin: 0 0 2px; }
+.yc-top .yc-state { margin-left: 0; }
+/* On: the section is the status card at the top of the page. */
+.settings section.yc[data-on="true"] { margin-top: 20px; padding: 16px 18px 18px; border: 1px solid color-mix(in srgb, var(--yolo) 40%, var(--line)); border-left: 4px solid var(--yolo); border-radius: 10px; background: var(--surface); }
+.yc[data-on="true"] h2 { color: var(--danger); }
+.yc[data-on="true"] .yc-title .sub { color: var(--ink-2); }
+.yc .btn.is-focused { outline: 2px solid var(--focus); outline-offset: 2px; }
+.yc[data-on="true"] .yc-blocked { margin-top: 14px; border: 0; padding: 14px 0 0; border-top: 1px solid var(--line); border-radius: 0; background: none; }
+.yc-blocked h3 .pill { font-weight: 650; }
+.yc-pin { margin-top: 12px; color: var(--muted); font-size: 13px; }
+.yc-details { margin-top: 12px; }
+.yc-details > summary { cursor: pointer; color: var(--ink-2); font-size: 13.5px; font-weight: 650; padding: 4px 0; }
+.yc[data-on="true"] .yc-details { border-top: 1px solid var(--line); padding-top: 10px; }
+.paused-summary { margin-top: 4px; color: var(--ink-2); font-size: 14px; max-width: 62ch; }
+.settings section.paused { margin-top: 26px; }
+.settings section.paused h2 { color: var(--ink-2); }
+/* Popup: confirmation after turning YOLO off. */
+.flash { margin: 0 16px 10px; padding: 8px 12px; border-radius: 8px; background: var(--go-bg); color: var(--go); font-size: 13px; font-weight: 650; }
+.yc-blocked h3 span.pill { color: var(--ink-2); background: var(--sunk); font-size: 11.5px; }
+/* Round 4 */
+.yc-title h2 { display: flex; align-items: center; gap: 10px; }
+.yc-title .yc-state { margin: 0; }
+.yc-icon { width: 36px; height: 36px; align-self: flex-start; }
+.yc[data-on="true"] .yc-title h2 { font-size: 24px; letter-spacing: -0.01em; }
+.settings section.yc[data-on="true"] { background: color-mix(in srgb, var(--danger-bg) 35%, var(--surface)); }
+@media (prefers-color-scheme: dark) { .settings section.yc[data-on="true"] { border-color: rgba(239, 96, 80, .5); border-left-color: #e5534b; } }
+.add input::placeholder { font-family: var(--sans); }
+.yc-warnrow { display: grid; grid-template-columns: 20px 1fr; gap: 10px; align-items: start; }
+.yc-warnrow [data-icon] { margin: 1px 0 0 !important; }
+.yc:not([data-on="true"]) .yc-blocked { margin-top: 16px; }
+body.yolo-on.popup .top::after { height: 6px; }
+:root { --yolo-head: #a61b1b; }
+@media (prefers-color-scheme: dark) { :root { --yolo-head: #b3261e; } }
+body.yolo-on.popup .top { background: var(--yolo-head); }
+.yc-blocked h3 #ycBlockedHead { color: var(--ink); font-size: 15px; font-weight: 700; }
+.yc-table col.c1 { width: 24%; } .yc-table col.c2 { width: 33%; } .yc-table col.c3 { width: 43%; }
+.yc[data-on="true"] .yc-pin { margin-top: 6px; }
+.settings-flash { margin: 14px 0 0; }
+/* Round 5 */
+.settings section.yc[data-on="true"] { border: 2px solid var(--yolo); }
+@media (prefers-color-scheme: dark) { .settings section.yc[data-on="true"] { border-color: #e5534b; } }
+.yc[data-on="true"] .yc-table { font-size: 13px; }
+.yc[data-on="true"] .yc-table col.c1 { width: 26%; } .yc[data-on="true"] .yc-table col.c2 { width: 30%; } .yc[data-on="true"] .yc-table col.c3 { width: 44%; }
+.yc-details > summary { display: flex; align-items: center; gap: 8px; list-style: none; }
+.yc-details > summary::-webkit-details-marker { display: none; }
+.yc-details > summary::before { content: ""; width: 6px; height: 6px; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(-45deg); transition: transform .15s; }
+.yc-details[open] > summary::before { transform: rotate(45deg); }
+.yc .settings-flash { margin: 0 0 12px; }
+.yc[data-on="true"] .yc-table col.c1 { width: 22%; } .yc[data-on="true"] .yc-table col.c2 { width: 35%; } .yc[data-on="true"] .yc-table col.c3 { width: 43%; }

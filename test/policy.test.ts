@@ -96,3 +96,25 @@ describe("commitment-sounding controls", () => {
     expect(needsGuard({ role: "button", name: "Next page" })).toBe(false);
   });
 });
+
+describe("YOLO mode", () => {
+  const yolo = { ...DEFAULT_SETTINGS, yolo: true };
+  test("off by default, and tab ops are refused without it", () => {
+    expect(DEFAULT_SETTINGS.yolo).toBe(false);
+    const open = { ...DEFAULT_SETTINGS, armedUntil: Date.now() + 60_000, allow: ["a.com"] };
+    expect(refusal(open, "openTab", {}, "a.com")).toMatch(/YOLO/);
+    expect(refusal(open, "closeTab", {}, "a.com")).toMatch(/YOLO/);
+  });
+  test("no lock, no clock, any site, tabs allowed", () => {
+    expect(isArmed(yolo)).toBe(true);
+    expect(siteAllowed(yolo, "mail.google.com")).toBe(true);
+    expect(refusal(yolo, "click", {}, "bank.example")).toBeNull();
+    expect(refusal(yolo, "openTab", { url: "https://x.com" }, null)).toBeNull();
+    expect(refusal({ ...yolo, readOnly: true }, "fill", {}, "a.com")).toBeNull();
+  });
+  test("the blocked list still wins", () => {
+    const s = { ...yolo, block: ["bank.example"] };
+    expect(siteAllowed(s, "www.bank.example")).toBe(false);
+    expect(refusal(s, "snapshot", {}, "www.bank.example")).toMatch(/blocked list/);
+  });
+});

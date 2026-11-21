@@ -30,14 +30,14 @@ const VERSION: string = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf
 export const STATES = [
   "fresh", "setup-1", "setup-2", "setup-3", "setup-finished",
   "bridge-off", "refused", "locked", "locked-allowed", "ending", "jev-ready-on", "armed", "allowed", "blocked", "read-only", "mismatch", "bridge-old", "firefox-old",
-  "no-site", "every-site", "always-on", "wide-open", "jev-on", "jev-no-key", "jev-key-off", "picked", "setup-done",
+  "no-site", "yolo", "every-site", "always-on", "wide-open", "jev-on", "jev-no-key", "jev-key-off", "picked", "setup-done",
   "jev-nexos-on", "jev-nexos-no-key", "jev-nexos-uncal", "jev-local", "jev-custom", "jev-old-bridge",
   "activity", "activity-empty", "activity-old-bridge",
 ];
 
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8", ".png": "image/png", ".json": "application/json",
+  ".css": "text/css; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml", ".json": "application/json",
 };
 
 /** Force one theme: the dark block applies always (dark) or never (light). */

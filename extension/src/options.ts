@@ -46,6 +46,7 @@ function render(s: Status | null) {
   // The radios always show what is in force; a dangerous choice waiting for its confirmation is only marked pending.
   for (const r of radios("access")) r.checked = r.value === (alwaysOn ? "always" : "hour");
   for (const r of radios("mode")) r.checked = r.value === siteMode;
+  renderYolo(s);
   renderJev(s);
 
   // Sites: redraw only when the lists changed, so focus and hover are not lost every poll.
@@ -245,6 +246,128 @@ function guarded(name: string, danger: string, confirmId: string, yesId: string,
     radios(name).find((x) => x.value === danger)!.focus();
   });
 }
+// ── YOLO mode ──────────────────────────────────────────────────────────────
+// Off: the table of what it removes, then the typed confirmation. On: the section moves to the top
+// and becomes the status block: since when, Turn off, the Blocked list (the one limit left), and the
+// table folded away. The access and sites sections collapse to one "paused" line each.
+const clockAt = (ms: number) => new Date(ms || Date.now()).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+let blockedDrawn = "";
+let yoloShown: boolean | null = null;
+function renderYolo(s: Status) {
+  const on = s.settings.yolo === true;
+  const sec = $("yolo");
+  sec.dataset.on = String(on);
+  $("yoloHeadText").textContent = on ? "YOLO mode is on" : "YOLO mode";
+  $("yoloIcon").hidden = !on;
+  $("yoloLead").textContent = on
+    ? `Since ${clockAt(s.settings.yoloSince)}. Claude can use any site you haven't blocked, including email and banking, with no time limit.`
+    : "Turns off every limit in this table at once. Use it only in a browser profile you can afford to lose.";
+  $("yoloState").hidden = on;
+  $("yoloOff").hidden = !on;
+  $("yoloForm").hidden = on;
+  $("yoloWarn").hidden = on;
+  // The never-touch list is there before turning on too, so the bank is blocked before anything opens up.
+  $("ycBlockedHead").textContent = on ? "Blocked sites" : "Sites YOLO mode will never touch";
+  $("ycEnforced").hidden = !on;
+  $("yoloBlocked").hidden = false;
+  // One list: this is the same Blocked list as under "Where Claude can work", and it says so when both show.
+  $("ycBlockedSub").textContent = on ? "The only limit YOLO mode keeps. Claude can't read or act on these sites."
+    : s.settings.block.length ? "Your Blocked list, the same one as under Where Claude can work. Add your email, bank and password manager before you turn it on."
+    : "Add your email, bank and password manager before you turn it on. They go on your Blocked list.";
+  $("yoloBlockedEmpty").textContent = on ? "Nothing blocked yet. Add your email, bank and password manager now." : "Nothing blocked yet.";
+  $("yoloPin").hidden = !on;
+  $("ycSummary").hidden = !on;
+  $("ycNowHead").textContent = on ? "Your settings, paused" : "Now";
+  if (yoloShown !== on) {
+    ($("ycDetails") as HTMLDetailsElement).open = !on;
+    // Off: table, then the never-touch list, then the confirm field. On: the list comes first.
+    if (on) $("ycDetails").before($("yoloBlocked")); else $("ycDetails").after($("yoloBlocked"));
+  }
+  $("ycAccess").textContent = s.settings.alwaysOn ? "Open until you press Stop" : "Locks after 1 hour";
+  $("ycSites").textContent = s.settings.siteMode === "block" ? "Every site but blocked ones" : "Only sites you allow";
+  $("ycRead").textContent = s.settings.readOnly ? "On" : "Can be turned on";
+  // Paused sections: one line each instead of controls that can't be used.
+  for (const n of document.querySelectorAll<HTMLElement>("[data-yolo-note]")) n.hidden = !on;
+  for (const id of ["access", "sites"]) {
+    $(id).classList.toggle("paused", on);
+    for (const n of $(id).querySelectorAll<HTMLElement>("[data-normal], .choices")) n.hidden = on;
+  }
+  $("sitesEdit").hidden = on;
+  $("accessPaused").textContent = `Your choice, “${s.settings.alwaysOn ? "Until I press Stop" : "One hour, then it locks itself"}”, comes back when YOLO mode is off.`;
+  const link = document.createElement("a"); link.href = "#yoloBlockSite"; link.textContent = "block it above";
+  link.addEventListener("click", (e) => { e.preventDefault(); $("yoloBlockSite").focus(); });
+  $("sitesPaused").replaceChildren(`Your choice, “${s.settings.siteMode === "block" ? "Every site, except the ones I block" : "Only the sites I allow"}”, comes back when YOLO mode is off. To keep Claude off a site now, `, link, ".");
+  $("accessPaused").hidden = $("sitesPaused").hidden = !on;
+  document.body.classList.toggle("yolo-on", on);
+  if (on) $("bar").dataset.tone = "yolo";
+  // While on, the section sits at the top of the page; off, it goes back above "Find controls".
+  if (yoloShown !== on) { if (on) $("access").before(sec); else $("jev").before(sec); }
+  yoloShown = on;
+  const sig = JSON.stringify(s.settings.block);
+  if (sig !== blockedDrawn) {
+    blockedDrawn = sig;
+    $("yoloBlockedList").replaceChildren(...[...s.settings.block].sort().map((host) => {
+      const li = document.createElement("li");
+      const name = document.createElement("code"); name.textContent = host;
+      const rm = document.createElement("button"); rm.type = "button"; rm.className = "btn"; rm.textContent = "Unblock";
+      rm.setAttribute("aria-label", `Unblock ${host}. With YOLO mode on, Claude can use it right away.`);
+      rm.addEventListener("click", () => { if (confirm(`Unblock ${host}? With YOLO mode on, Claude can use it right away.`)) save("forgetSite", { host }); });
+      li.append(name, rm);
+      return li;
+    }));
+    $("yoloBlockedEmpty").hidden = s.settings.block.length > 0;
+  }
+}
+// Letters only: "yolo" in any case counts; zeros get a hint instead of a silent refusal.
+const YOLO_HINT = "Covers every tab in this browser profile. Your current settings come back when you turn it off.";
+const typed = () => $<HTMLInputElement>("yoloWord").value.trim();
+const yoloTyped = () => typed().toUpperCase() === "YOLO";
+function paintConfirm() {
+  const ok = yoloTyped();
+  $("yoloOn").setAttribute("aria-disabled", String(!ok));
+  $("yoloOn").dataset.ready = String(ok);
+  $("yoloOk").hidden = !ok;
+  const zeros = /0/.test(typed()) && typed().toUpperCase().replace(/0/g, "O") === "YOLO";
+  $("yoloHint").textContent = zeros ? "Use the letter O, not zero." : YOLO_HINT;
+  $("yoloHint").classList.toggle("error", zeros);
+  if (zeros) $("yoloWord").setAttribute("aria-invalid", "true"); else $("yoloWord").removeAttribute("aria-invalid");
+}
+$("yoloWord").addEventListener("input", paintConfirm);
+$<HTMLFormElement>("yoloForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!yoloTyped()) { $<HTMLInputElement>("yoloWord").focus(); $("yoloHint").textContent = "Type YOLO in the box first."; $("yoloHint").classList.add("error"); return; }
+  $<HTMLInputElement>("yoloWord").value = "";
+  paintConfirm();
+  await save("setYolo", { value: true });
+  window.scrollTo({ top: 0 });
+  $("yoloLive").hidden = true;
+  // Moved focus must show its ring, even after a mouse click on the button that turned it on.
+  ($("yoloOff") as any).focus({ focusVisible: true });
+  $("yoloOff").classList.add("is-focused");
+  $("yoloOff").addEventListener("blur", () => $("yoloOff").classList.remove("is-focused"), { once: true });
+});
+let liveTimer = 0;
+$("yoloOff").addEventListener("click", async () => {
+  await save("setYolo", { value: false });
+  // A big change gets more than "Saved": a visible line for a few seconds, read out by screen readers.
+  $("yoloLive").textContent = "YOLO mode is off. Your limits are back.";
+  $("yoloLive").hidden = false;
+  // The section has moved back down the page: follow it, so the confirmation is where the eyes go.
+  $("yolo").scrollIntoView({ block: "start" });
+  clearTimeout(liveTimer);
+  liveTimer = window.setTimeout(() => { $("yoloLive").hidden = true; }, 5000);
+});
+$<HTMLFormElement>("yoloBlockForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const input = $<HTMLInputElement>("yoloBlockSite");
+  const raw = input.value.trim().replace(/^\*\./, "");
+  const host = hostOf(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+  if (!host || !host.includes(".")) { input.setAttribute("aria-invalid", "true"); return; }
+  input.removeAttribute("aria-invalid");
+  input.value = "";
+  save("blockSite", { host });
+});
+
 guarded("access", "always", "confirmAccess", "yesAccess", (v) => save("setAlwaysOn", { value: v === "always" }));
 guarded("mode", "block", "confirmSites", "yesSites", (v) => save("setSiteMode", { value: v }));
 

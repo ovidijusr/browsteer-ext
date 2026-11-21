@@ -11,7 +11,7 @@ import { CONFIG_FILE, UPDATE_CMD, clock, command, copyWithFeedback, getStatus, h
 import { ARM_MINUTES, covers } from "./policy";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
-type Tone = "boot" | "off" | "locked" | "open" | "ending" | "danger";
+type Tone = "boot" | "off" | "locked" | "open" | "ending" | "danger" | "yolo";
 type Act = { label: string; type: string; extra?: Record<string, unknown>; icon?: IconName; style?: "primary" | "danger" | "plain"; title?: string; warn?: boolean };
 type Card = { bar: Tone; tone: Tone; icon: IconName; state: string; host?: string; pill?: string; pillOk?: boolean; detail?: string; time?: string; note?: string; links?: boolean };
 
@@ -41,10 +41,14 @@ function card(s: Status): Card {
   const paired = s.connected && s.pairedAt > 0 && ago < ARM_MINUTES;
   const pairing = !s.connected ? idle : paired ? `Claude Code paired ${ago < 1 ? "just now" : `${ago} min ago`}` : "";
   const listed = site && s.settings.allow.some((e) => covers(e, host));
-  const elsewhere = s.armed ? ` Your ${site?.blocked ? "other " : ""}allowed sites stay open ${openFor(s)}.` : "";
+  const elsewhere = s.settings.yolo ? " YOLO mode is still on for every other site." : s.armed ? ` Your ${site?.blocked ? "other " : ""}allowed sites stay open ${openFor(s)}.` : "";
+  if (s.settings.yolo && !site?.blocked) return {
+    bar: "yolo", tone: "danger", icon: "danger", state: site ? "Claude has full control here" : "Not a website", host: host || undefined,
+    detail: site ? "It can read and change this site, move to any unblocked site, and open or close tabs. No time limit." : "It can read and change any unblocked site, and open or close tabs. No time limit.", note: pairing,
+  };
   if (s.refused && !s.connected) return { bar: "off", tone: "off", icon: "plug", state: "This bridge doesn't trust this browser yet", detail: "The bridge on this computer only works with the extensions on its list. Add this one:" };
   if (!s.connected && !s.setupDone) return { bar: "off", tone: "off", icon: "plug", state: "Not set up", detail: "Finish setup to connect Claude Code to this browser." };
-  if (site?.blocked) return { bar, tone: "locked", icon: "blocked", state: "Blocked here", host, detail: `Claude can never act on this site.${elsewhere}`, note: idle };
+  if (site?.blocked) return { bar, tone: "locked", icon: "blocked", state: "Blocked here", host, detail: `Claude can't read or act on this site.${elsewhere}`, note: idle };
   if (!s.armed) return {
     bar, tone: "locked", icon: "lock", state: "Locked", host,
     pill: !site ? "" : listed ? "On your allowed list" : s.settings.siteMode === "block" ? "" : "Not allowed yet", pillOk: !!listed,
@@ -69,6 +73,12 @@ function actions(s: Status): { primary?: Act; secondary?: Act } {
   const stop: Act = { label: "Stop now", type: "disarm", icon: "stop", style: isWide(s) ? "danger" : "primary", title: stopTitle };
   const reset: Act | undefined = always ? undefined : { label: "Reset to 1 hour", type: "arm", icon: "clock", style: "plain" };
   const open: Act = { label: always ? "Open access until I press Stop" : "Open access for 1 hour", type: "arm", style: "primary" };
+  if (s.settings.yolo) {
+    const off: Act = { label: "Turn off YOLO mode", type: "setYolo", extra: { value: false }, icon: "stop", style: "primary" };
+    // On an unblocked site, fencing it off is the other quick move.
+    const fence: Act | undefined = site && !site.blocked ? { label: `Block ${host.length > 22 ? "this site" : host}`, type: "blockSite", extra: { host }, icon: "blocked", style: "plain", title: "Claude can't use this site until you unblock it. YOLO mode stays on." } : undefined;
+    return { primary: off, secondary: fence };
+  }
   if (site?.blocked) return s.armed ? { primary: { ...stop, style: "plain" } } : {};
   if (!s.armed) {
     // A long host doesn't fit the button: the card above names it in full.
@@ -103,7 +113,12 @@ function render(s: Status | null) {
   $("copy").setAttribute("aria-label", `Copy the command /browse ${s.key}`);
 
   const c = card(s);
-  $("bar").dataset.tone = c.bar;
+  $("bar").dataset.tone = s.settings.yolo ? "yolo" : c.bar;
+  document.body.classList.toggle("yolo-on", !!s.settings.yolo);
+  $<HTMLImageElement>("logo").src = s.settings.yolo ? "icons/wheel-white.svg" : "icons/48.png";
+  show("yoloStrip", !!s.settings.yolo);
+  $("appName").textContent = s.settings.yolo ? "YOLO mode" : "Browsteer";
+  if (s.settings.yolo) $("yoloStrip").textContent = `Since ${new Date(s.settings.yoloSince || Date.now()).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
   $("status").dataset.tone = c.tone;
   setIcon($("sIcon"), c.icon);
   $("sState").textContent = c.state;
@@ -135,9 +150,10 @@ function render(s: Status | null) {
   // Read and act, or read only: chosen before granting.
   const site = s.site;
   for (const r of document.querySelectorAll<HTMLInputElement>("input[name=mode]")) r.checked = r.value === (s.settings.readOnly ? "read" : "act");
-  show("modeWrap", !!site && !site.blocked);
+  // YOLO ignores read-only, so the choice is not offered while it is on.
+  show("modeWrap", !!site && !site.blocked && !s.settings.yolo);
   // The label says when the choice applies: now, or at the next opening.
-  show("segLabel", !!site && !site.blocked);
+  show("segLabel", !!site && !site.blocked && !s.settings.yolo);
   // Open: a short label beside the control. Locked: a longer one above it, saying when it applies.
   $("modeWrap").dataset.inline = String(s.armed && !segFlash);
   if (!segFlash) $("segLabel").textContent = s.armed ? "Claude may" : "When access opens, Claude may";
@@ -233,7 +249,20 @@ function twoStep(id: string, ask: () => string, rest: () => string, run: () => P
   return () => armed > 0 && Date.now() - armed < 4000;
 }
 
-$("primary").addEventListener("click", () => acts.primary && act(acts.primary.type, acts.primary.extra));
+$("primary").addEventListener("click", async () => {
+  const a = acts.primary;
+  if (!a) return;
+  await act(a.type, a.extra);
+  // Turning YOLO off is a big change: say it happened, for a few seconds, and to screen readers.
+  if (a.type === "setYolo") flash("YOLO mode is off. Your limits are back.");
+});
+let flashTimer = 0;
+function flash(msg: string) {
+  $("flash").textContent = msg;
+  show("flash", true);
+  clearTimeout(flashTimer);
+  flashTimer = window.setTimeout(() => show("flash", false), 4000);
+}
 $("secondary").addEventListener("click", () => acts.secondary && act(acts.secondary.type, acts.secondary.extra));
 // Switching mode while open takes effect at once: say so in the label for two seconds.
 let segFlash = 0;

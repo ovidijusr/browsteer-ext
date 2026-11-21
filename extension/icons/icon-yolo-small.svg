@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <defs>
+    <clipPath id="tile"><rect width="32" height="32" rx="7"/></clipPath>
+    <pattern id="tape" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="12" height="12" fill="#f5c400"/><rect width="6" height="12" fill="#16181d"/></pattern>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect width="32" height="32" fill="#c42b22"/>
+    <rect y="22" width="32" height="10" fill="url(#tape)"/>
+  </g>
+  <circle cx="16" cy="12" r="6.8" fill="none" stroke="#fff" stroke-width="2.8"/>
+  <g stroke="#fff" stroke-width="2.8" stroke-linecap="round"><line x1="16" y1="12" x2="16" y2="2.8"/><line x1="16" y1="12" x2="8.2" y2="16.5"/><line x1="16" y1="12" x2="23.8" y2="16.5"/></g>
+</svg>

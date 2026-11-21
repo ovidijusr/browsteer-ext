@@ -29,6 +29,7 @@ in the popup. Neither Claude nor the bridge has a message that alters them.
 | Passwords | always | Password field contents are masked in snapshots, form reports, reads and HTML. |
 | Commitment buttons | always | Controls named like delete, pay, send, or sign out, and real buttons with no name at all, are not activated by `browser_click` (by ref or by coordinates, including inside web components) or by Enter or Space in `browser_press`. The exception is a call that carries `confirm: true`, which Claude is instructed to set only after asking you. Enter in a form field is judged by the form's submit button. |
 | Working indicator | always | A bar across the top of the tab while requests arrive. Page styles cannot hide it, but a page script could remove the element, so the toolbar badge is the indicator to trust: it shows a ✓ exactly while Claude may act (bridge connected, access open) and nothing otherwise. |
+| YOLO mode | off | Removes the access window, the allowed-site list, read only, the one-site-per-session lock and the `browser_fetch` same-site rule, and lets Claude open, close and switch tabs. Blocked sites stay blocked. Turned on only from the Settings page after typing `YOLO`; the extension reports it to the bridge, which has no message to turn it on. While on, the toolbar icon is red with a hazard-tape band, and unblocking a site asks for confirmation. *Stop now* turns it off. |
 
 These are enforced in the bridge:
 

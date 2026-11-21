@@ -64,7 +64,7 @@
     hubVersion: VERSION,
     bridgeDir: "/Users/sam/code/browsteer-ext",
     firefox: false,
-    settings: { armedUntil: 0, alwaysOn: false, readOnly: false, siteMode: "allow", allow: [], block: [] },
+    settings: { armedUntil: 0, alwaysOn: false, readOnly: false, siteMode: "allow", allow: [], block: [], yolo: false },
     site: { host: "github.com" },
     jev: { on: false, keyPresent: false, envOverride: false, targeting: provider("typesafe") },
     setupDone: true,
@@ -104,6 +104,8 @@
     "bridge-old": (s) => { s.hubVersion = "2.0.1"; s.settings.armedUntil = soon; s.settings.allow = ["github.com"]; },
     "firefox-old": (s) => { s.firefox = true; s.hubVersion = VERSION.replace(/^\d+/, (m) => String(+m + 1)); s.settings.armedUntil = soon; s.settings.allow = ["github.com"]; },
     mismatch: (s) => { s.hubVersion = VERSION.replace(/^\d+/, (m) => String(+m + 1)); s.settings.armedUntil = soon; s.settings.allow = ["github.com"]; },
+    "yolo-blocked": (s) => { s.settings.yolo = true; s.settings.yoloSince = Date.now() - 47 * 60_000; s.settings.allow = ["github.com"]; s.settings.block = ["github.com"]; s.pairedAt = Date.now() - 2 * 60_000; },
+    yolo: (s) => { s.settings.block = ["mybank.example"]; s.settings.yolo = true; s.settings.yoloSince = Date.now() - 47 * 60_000; s.settings.allow = ["github.com"]; s.pairedAt = Date.now() - 2 * 60_000; },
     "no-site": (s) => { s.settings.armedUntil = soon; s.site = null; },
     "every-site": (s) => { s.settings.armedUntil = soon; s.settings.siteMode = "block"; },
     "always-on": (s) => { s.settings.alwaysOn = true; s.settings.armedUntil = 8_640_000_000_000_000; s.settings.allow = ["github.com"]; },
@@ -142,11 +144,11 @@
   const covers = (e, h) => h === e || h.endsWith(`.${e}`);
   const status = () => {
     const s = JSON.parse(JSON.stringify(state));
-    s.armed = s.settings.armedUntil > Date.now();
+    s.armed = s.settings.yolo === true || s.settings.armedUntil > Date.now();
     if (s.site) {
       const h = s.site.host;
       const blocked = s.settings.block.some((e) => covers(e, h));
-      s.site = { host: h, blocked, allowed: !blocked && (s.settings.siteMode === "block" || s.settings.allow.some((e) => covers(e, h))) };
+      s.site = { host: h, blocked, allowed: !blocked && (s.settings.yolo === true || s.settings.siteMode === "block" || s.settings.allow.some((e) => covers(e, h))) };
     }
     return s;
   };
@@ -182,7 +184,8 @@
       case "setAlwaysOn": st.alwaysOn = msg.value === true; if (st.armedUntil > Date.now()) st.armedUntil = st.alwaysOn ? 8_640_000_000_000_000 : Math.min(st.armedUntil, Date.now() + 60 * 60_000); break;
       case "removeJevKey": if (state.jev) { state.jev.keyPresent = false; state.jev.on = false; } break;
       case "setJevKey": if (state.jev) { state.jev.keyPresent = true; state.jev.on = true; } break;
-      case "disarm": st.armedUntil = 0; break;
+      case "disarm": st.armedUntil = 0; st.yolo = false; break;
+      case "setYolo": st.yolo = msg.value === true; st.yoloSince = st.yolo ? Date.now() : 0; break;
       case "setReadOnly": st.readOnly = msg.value === true; break;
       case "setSiteMode": st.siteMode = msg.value === "block" ? "block" : "allow"; break;
       case "allowSite": st.allow = [...without(st.allow, msg.host), msg.host]; st.block = without(st.block, msg.host);

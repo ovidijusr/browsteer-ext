@@ -44,7 +44,7 @@ interface Controller {
   /** Random id that groups this session's rows in the action log (Settings › Activity). */
   session: string;
 }
-type SockData = { role: "extension" | "control" | null; key: string | null; ctl: Controller | null; peer: Peer; origin: string | null; extVersion: string | null; browserName: string | null };
+type SockData = { role: "extension" | "control" | null; key: string | null; ctl: Controller | null; peer: Peer; origin: string | null; extVersion: string | null; browserName: string | null; yolo: boolean };
 type Sock = ServerWebSocket<SockData>;
 
 const browsers = new Map<string, Sock>(); // key → extension socket
@@ -148,7 +148,7 @@ function callExtension(ctl: Controller, op: string, params: Record<string, unkno
   // The extension checks the tab against the session's site BEFORE doing anything,
   // so a click, a keystroke or a read with no address in its reply cannot land on
   // another site either. siteCheck below still covers the first op of a session.
-  const sendParams = ctl.site && loadConfig().siteLock ? { ...pinned, lockSite: ctl.site } : pinned;
+  const sendParams = ctl.site && siteLockOn(ctl) ? { ...pinned, lockSite: ctl.site } : pinned;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => { pending.delete(id); reject(new Error(`Extension timed out after ${timeoutMs}ms on '${op}'. If the page opened a confirm()/prompt() box it is waiting for an answer: answer it in the browser, or call browser_dialogs({confirm:"accept"|"dismiss"}) and redo the action.`)); }, timeoutMs);
     pending.set(id, { resolve: (r: any) => { const refuse = siteCheck(ctl, op, r?.url); refuse ? reject(new Error(refuse)) : resolve(r); }, reject, timer, sock });
@@ -164,10 +164,16 @@ function callExtension(ctl: Controller, op: string, params: Record<string, unkno
 // learns where it ended up; the next read on the foreign site is what is refused.
 // (The extension refuses to START an action on a foreign site; what is exempt here
 // is only the reply to an action that began at home and ended up elsewhere.)
+/** The lock applies unless it is off in config.json, or the person put the paired browser in YOLO mode. */
+function siteLockOn(ctl: Controller): boolean {
+  if (!loadConfig().siteLock) return false;
+  return !(ctl.activeKey && browsers.get(ctl.activeKey)?.data.yolo);
+}
+const yoloOn = (ctl: Controller) => !!(ctl.activeKey && browsers.get(ctl.activeKey)?.data.yolo);
 const ACTION_RESULT = new Set(["click", "press", "fill", "select", "type", "pulse", "navigate", "dialogs", "pick"]);
 function siteCheck(ctl: Controller, op: string, url: string | undefined): string | null {
   const site = siteOf(url);
-  if (!site || !loadConfig().siteLock) return null;
+  if (!site || !siteLockOn(ctl)) { if (site) ctl.site = site; return null; }
   if (!ctl.site) { ctl.site = site; return null; }
   if (site === ctl.site || ACTION_RESULT.has(op)) return null;
   return lockMessage(ctl.site, site);
@@ -579,7 +585,7 @@ async function execOne(ctl: Controller, op: string, p: any): Promise<Res> {
     case "options": try { const r = await callExtension(ctl, "options", { ref: p.ref }); logAction({ tool: "options", ref: p.ref, ok: true }); return ok(r.options.join("\n")); } catch (e: any) { return fail(e.message); }
     case "read": try { const r = await callExtension(ctl, "read", { ref: p.ref }); logAction({ tab_url: r?.url, tool: "read", ref: p.ref, ok: true }); return ok(r.text ?? ""); } catch (e: any) { logAction({ tool: "read", ref: p.ref, ok: false, error: e.message }); return fail(e.message); }
     case "navigate":
-      if (ctl.site && loadConfig().siteLock && siteOf(p.url) !== ctl.site) {
+      if (ctl.site && siteLockOn(ctl) && siteOf(p.url) !== ctl.site) {
         logAction({ tab_url: p.url, tool: "navigate", ok: false, error: "site lock" });
         return fail(lockMessage(ctl.site, siteOf(p.url) ?? String(p.url)).replace("and this tab is on", "and that address is on"));
       }
@@ -595,6 +601,26 @@ async function execOne(ctl: Controller, op: string, p: any): Promise<Res> {
       return ok(`${header}${noteUrl(ctl, r?.url)}\n\n${r.html}`);
     } catch (e: any) { logAction({ tool: "html", ref: p.ref ?? null, ok: false, error: e.message }); return fail(e.message); }
     case "tabs": try { const r = await callExtension(ctl, "tabs"); const txt = r.tabs.map((t: any) => `[${t.tabId}]${t.active ? " *active" : ""}  ${t.title ?? ""}\n      ${t.url ?? ""}`).join("\n"); const hidden = r.hidden ? `\n(${r.hidden} other tab${r.hidden === 1 ? " is" : "s are"} on sites the user has not allowed; they are not listed.)` : ""; return ok((txt || "no tabs on allowed sites") + hidden); } catch (e: any) { return fail(e.message); }
+    case "tab": try {
+      // Open, close or switch tabs. The extension refuses all three unless the person turned on YOLO mode.
+      const action = String(p.action ?? "");
+      if (action === "open") {
+        const r = await callExtension(ctl, "openTab", { url: p.url ?? "about:blank", background: p.background === true });
+        // Later calls act in the new tab: that is almost always why it was opened.
+        ctl.pinnedTabId = r.tabId; ctl.autoPinned = false; ctl.noAutoPin = false; ctl.lastUrl = null;
+        logAction({ tab_url: p.url ?? null, tool: "tab", value: "open", ok: true });
+        return ok(`Opened tab ${r.tabId}${p.url ? ` at ${p.url}` : ""}${p.background ? " in the background" : ""} and pinned to it. Snapshot once it has loaded.`);
+      }
+      if (action === "close" || action === "focus") {
+        if (p.tabId == null) return fail(`browser_tab ${action}: pass tabId (from browser_tabs).`);
+        const r = await callExtension(ctl, action === "close" ? "closeTab" : "focusTab", { tabId: p.tabId });
+        if (action === "close" && ctl.pinnedTabId === p.tabId) { ctl.pinnedTabId = null; ctl.autoPinned = false; ctl.lastUrl = null; }
+        if (action === "focus") { ctl.pinnedTabId = p.tabId; ctl.autoPinned = false; ctl.noAutoPin = false; ctl.lastUrl = null; }
+        logAction({ tab_url: r?.url ?? null, tool: "tab", value: action, ok: true });
+        return ok(action === "close" ? `Closed tab ${p.tabId} (${r?.title ?? r?.url ?? ""}).` : `Switched to tab ${p.tabId} (${r?.title ?? r?.url ?? ""}) and pinned to it.`);
+      }
+      return fail("browser_tab: action must be open, close or focus.");
+    } catch (e: any) { logAction({ tool: "tab", value: String(p.action ?? ""), ok: false, error: e.message }); return fail(e.message); }
     case "pin":
       if (p.tabId == null) {
         // Explicit unpin is a decision — don't quietly auto-pin again afterwards.
@@ -624,7 +650,8 @@ async function execOne(ctl: Controller, op: string, p: any): Promise<Res> {
     } catch (e: any) { return fail(e.message); }
     case "fetch": try {
       const method = (p.method ?? "GET").toUpperCase();
-      const cfg = loadConfig();
+      const cfg = { ...loadConfig() };
+      if (yoloOn(ctl)) cfg.fetchAnySite = true; // YOLO: any site, redirects followed
       if (!cfg.fetchWrite && method !== "GET" && method !== "HEAD")
         return fail(`browser_fetch only reads (GET/HEAD); ${method} is refused. To change something on a site, use the page's own controls. ("fetchWrite": true in ~/.browsteer/config.json lifts this.)`);
       if (!cfg.fetchAnySite) {
@@ -976,7 +1003,7 @@ if (process.argv.includes("--stop")) {
         const origin = req.headers.get("origin");
         const peer = classifyOrigin(origin);
         if (peer === "refused") return new Response("forbidden", { status: 403 });
-        if (server.upgrade(req, { data: { role: null, key: null, ctl: null, peer, origin, extVersion: null, browserName: null } })) return;
+        if (server.upgrade(req, { data: { role: null, key: null, ctl: null, peer, origin, extVersion: null, browserName: null, yolo: false } })) return;
         return new Response("browsteer hub", { status: 200 });
       },
       websocket: {
@@ -1005,6 +1032,7 @@ if (process.argv.includes("--stop")) {
             ws.data.role = "extension"; ws.data.key = msg.key; browsers.set(msg.key, ws);
             ws.data.extVersion = typeof msg.version === "string" ? msg.version : null;
             ws.data.browserName = typeof msg.browser === "string" && /^[a-z]{2,12}$/.test(msg.browser) ? msg.browser : null;
+            ws.data.yolo = msg.yolo === true;
             console.error(`[hub] browser registered (extension v${ws.data.extVersion ?? "?"})`);
             // The popup shows a version mismatch, and the semantic-targeting state (never the API key).
             // The folder lets the popup write an exact "update Browsteer" prompt; it is only shown to the person.
@@ -1067,6 +1095,8 @@ if (process.argv.includes("--stop")) {
             return;
           }
           // The person chose "Let Claude switch site": sessions paired with this browser may start over on a new site.
+          // YOLO mode switched in the extension's Settings: only the browser itself can say so.
+          if (msg.type === "yolo" && ws.data.role === "extension") { ws.data.yolo = msg.on === true; console.error(`[hub] YOLO mode ${ws.data.yolo ? "ON" : "off"} for a browser`); return; }
           if (msg.type === "unlock" && ws.data.role === "extension") { for (const c of controllers) if (c.paired.has(ws.data.key!)) c.site = null; return; }
           if (ws.data.role === "extension") { const pr = pending.get(msg.id); if (!pr || pr.sock !== ws) return; clearTimeout(pr.timer); pending.delete(msg.id); if (msg.ok) { if (Array.isArray(msg.result?._dialogs)) dialogNotes.push(...msg.result._dialogs); pr.resolve(msg.result); } else pr.reject(new Error(msg.error ?? "unknown extension error")); return; }
           if (ws.data.role === "control" && typeof msg.op === "string") { execOp(ws.data.ctl!, msg.op, msg.params ?? {}).then((r) => { const text = dialogNotes.length ? `${r.text}\n⚠ Page dialog${dialogNotes.length > 1 ? "s" : ""}: ${dialogNotes.splice(0).join(" · ")}` : r.text; try { ws.send(JSON.stringify({ id: msg.id, ok: !r.isError, text })); } catch {} }); return; }

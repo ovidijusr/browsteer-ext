@@ -109,6 +109,7 @@ export function describe(r: ActionRow, detail = parse(r.detail)): string {
       return n ? `Uploaded ${plural(n, "file")}` : "Uploaded a file";
     }
     case "navigate": return "Opened the page";
+    case "tab": return r.value === "open" ? "Opened a new tab (YOLO)" : r.value === "close" ? "Closed a tab (YOLO)" : "Switched tabs (YOLO)";
     case "press": return `Pressed ${keyText(r.value)}${r.ref != null ? ` in [${r.ref}]` : ""}`;
     case "pick": return "Asked you to pick an element";
     case "fetch": return "Fetched an address on the site";

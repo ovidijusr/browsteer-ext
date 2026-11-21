@@ -377,6 +377,42 @@ describe("site lock", () => {
   });
 });
 
+describe("YOLO mode", () => {
+  const on = (url: string) => ({ ...snapResult(url, 42) });
+  test("lifts the site lock while the browser says it is on", async () => {
+    ext.send(JSON.stringify({ type: "yolo", on: true }));
+    await Bun.sleep(60);
+    canned.snapshot = on("https://mail.other.test/inbox");
+    expect((await ask("snapshot", {})).ok).toBe(true);
+    seenOps.length = 0;
+    expect((await ask("navigate", { url: "https://third.test/" })).ok).toBe(true);
+    const nav = seenOps.find((o) => o.op === "navigate");
+    expect(nav).toBeTruthy();
+    expect(nav!.params.lockSite).toBeUndefined();
+  });
+  test("browser_tab open is forwarded and pins the new tab", async () => {
+    canned.openTab = { tabId: 99, url: "https://new.test/" };
+    seenOps.length = 0;
+    const r = await ask("tab", { action: "open", url: "https://new.test/" });
+    expect(r.ok).toBe(true);
+    expect(r.text).toContain("Opened tab 99");
+    expect(seenOps.find((o) => o.op === "openTab")?.params.url).toBe("https://new.test/");
+    await ask("read", { ref: 1 });
+    expect(seenOps.at(-1)!.params.tabId).toBe(99);
+  });
+  test("turning it off brings the lock back, at the site the session is on", async () => {
+    ext.send(JSON.stringify({ type: "yolo", on: false }));
+    await Bun.sleep(60);
+    canned.snapshot = on("https://a.example/one");
+    expect((await ask("snapshot", {})).ok).toBe(false);
+    // Leave the session where the next suite expects it.
+    ext.send(JSON.stringify({ type: "unlock" }));
+    await Bun.sleep(60);
+    expect((await ask("snapshot", {})).ok).toBe(true);
+    await ask("pin", { tabId: 42 });
+  });
+});
+
 describe("browser_fetch limits", () => {
   const body = { status: 200, contentType: "application/json", finalUrl: "https://a.example/api", size: 2, bodyBase64: btoa("{}") };
 

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- YOLO: the wheel on danger red, over a band of hazard tape. -->
+  <defs>
+    <clipPath id="tile"><rect width="128" height="128" rx="28"/></clipPath>
+    <pattern id="tape" width="20" height="20" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="20" height="20" fill="#f5c400"/><rect width="10" height="20" fill="#16181d"/></pattern>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect width="128" height="128" fill="#c42b22"/>
+    <rect y="94" width="128" height="34" fill="url(#tape)"/>
+  </g>
+  <circle cx="64" cy="52" r="23" fill="none" stroke="#fff" stroke-width="8"/>
+  <g stroke="#fff" stroke-width="8" stroke-linecap="round"><line x1="64" y1="52" x2="64" y2="18"/><line x1="64" y1="52" x2="36" y2="68"/><line x1="64" y1="52" x2="92" y2="68"/></g>
+  <circle cx="64" cy="52" r="8.5" fill="#fff"/>
+</svg>

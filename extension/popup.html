@@ -10,11 +10,13 @@
   <div class="state-bar" id="bar" data-tone="boot" aria-hidden="true"></div>
 
   <header class="top">
-    <img src="icons/48.png" alt="" />
-    <span class="name">Browsteer</span>
+    <img src="icons/48.png" alt="" id="logo" />
+    <span class="name" id="appName">Browsteer</span>
+    <span class="yc-since" id="yoloStrip" hidden></span>
     <button class="icon-btn" id="settings" type="button" aria-label="Settings" title="Settings"><span data-icon="settings"></span></button>
   </header>
 
+  <p class="flash" id="flash" role="status" aria-live="polite" hidden></p>
   <!-- The answer this popup exists for: may Claude act here, now? -->
   <section class="status" id="status" data-tone="boot" role="status" aria-live="polite">
     <span class="status-icon" id="sIcon" data-icon="lock"></span>

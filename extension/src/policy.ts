@@ -26,8 +26,16 @@ export interface Settings {
   siteMode: "allow" | "block";
   allow: string[];
   block: string[];
+  /**
+   * YOLO mode: no lock, no clock, no allowed list, no one-site-per-session, and
+   * Claude may open, close and switch tabs. Turned on only from the Settings page,
+   * after typing YOLO; the toolbar icon turns red while it is on.
+   */
+  yolo: boolean;
+  /** When YOLO mode was turned on (epoch ms), 0 when off. */
+  yoloSince: number;
 }
-export const DEFAULT_SETTINGS: Settings = { armedUntil: 0, alwaysOn: false, readOnly: false, siteMode: "allow", allow: [], block: [] };
+export const DEFAULT_SETTINGS: Settings = { armedUntil: 0, alwaysOn: false, readOnly: false, siteMode: "allow", allow: [], block: [], yolo: false, yoloSince: 0 };
 export const ARM_MINUTES = 60;
 /** armedUntil for "always on": the largest time a Date can hold. */
 export const FOREVER = 8_640_000_000_000_000;
@@ -43,7 +51,7 @@ export function alwaysOnPatch(s: Settings, on: boolean, now = Date.now()): Parti
 }
 
 export function isArmed(s: Settings, now = Date.now()): boolean {
-  return s.armedUntil > now;
+  return s.yolo || s.armedUntil > now;
 }
 
 // ── Sites ────────────────────────────────────────────────────────────────────
@@ -58,8 +66,8 @@ export function covers(entry: string, host: string): boolean {
 }
 export function siteAllowed(s: Settings, host: string | null): boolean {
   if (!host) return false;
-  if (s.block.some((e) => covers(e, host))) return false; // a block always wins
-  return s.siteMode === "block" || s.allow.some((e) => covers(e, host));
+  if (s.block.some((e) => covers(e, host))) return false; // a block always wins, even in YOLO
+  return s.yolo || s.siteMode === "block" || s.allow.some((e) => covers(e, host));
 }
 
 // ── Read-only ────────────────────────────────────────────────────────────────
@@ -71,11 +79,28 @@ export function isWrite(op: string, params: any): boolean {
   return false;
 }
 
+// ── Tabs ─────────────────────────────────────────────────────────────────────
+/** Opening, closing and switching tabs: only in YOLO mode. */
+export const TAB_OPS = new Set(["openTab", "closeTab", "focusTab"]);
+
+// ── YOLO ─────────────────────────────────────────────────────────────────────
+/**
+ * The few things YOLO mode still refuses. Everything else is allowed: any site,
+ * any time, any tab. Return a refusal for Claude to relay, or null to allow.
+ */
+export function yoloRefusal(s: Settings, op: string, params: any, host: string | null): string | null {
+  if (host && s.block.some((e) => covers(e, host))) return `${host} is on the user's blocked list. Even in YOLO mode Browsteer will not read or operate it.`;
+  return null;
+}
+
 // ── The gate ─────────────────────────────────────────────────────────────────
 // Every refusal is phrased for Claude to relay: what is blocked, and what the
 // person (not Claude) can do about it. None of it can be changed from a page or
 // through the bridge — only from the popup.
 export function refusal(s: Settings, op: string, params: any, host: string | null, now = Date.now()): string | null {
+  if (s.yolo) return yoloRefusal(s, op, params, host);
+  if (TAB_OPS.has(op))
+    return "Opening, closing and switching tabs needs YOLO mode, which only the user can turn on (Browsteer Settings). Use browser_navigate in the current tab instead.";
   if (!isArmed(s, now))
     return "Browsteer is locked in this browser. Ask the user to open the page, click the Browsteer button and choose “Allow Claude on …” for that site.";
   if (s.readOnly && isWrite(op, params))
