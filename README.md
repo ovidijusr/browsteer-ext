@@ -111,15 +111,16 @@ default and marked dangerous: access *until I press Stop*, and *every site
 except the ones I block*. Each asks for a confirmation, and while either is on
 the popup turns red and says so.
 
-**YOLO mode**, also in Settings, takes all of it away at once: no lock, no time
-limit, every site except the ones you block, no one-site-per-session, read only
-ignored, and Claude may open, close and switch tabs (`browser_tab`). It turns
-on only after you type `YOLO` on the Settings page; Claude and web pages cannot
-turn it on, and the Settings page lets you add your email, bank and password
-manager to the Blocked list first. While it is on, the toolbar icon turns red with
-a band of hazard tape, the popup header turns red, and Settings opens with a YOLO
-status card and the Blocked list. **Stop now** or **Turn off
-YOLO mode** in the popup ends it.
+**YOLO mode**, also in Settings, takes all of it away at once: no pairing key
+required (any local session auto-connects), no lock, no time limit, every site
+except the ones you block, no one-site-per-session, read only ignored, and Claude
+may open, close and switch tabs (`browser_tab`). It turns on only after you type
+`YOLO` on the Settings page; Claude and web pages cannot turn it on, and the
+Settings page lets you add your email, bank and password manager to the Blocked
+list first. While it is on, the toolbar icon turns red with a band of hazard
+tape, the popup header turns red, and Settings opens with a YOLO status card and
+the Blocked list. **Stop now** or **Turn off YOLO mode** in the popup ends it
+and drops keyless sessions immediately.
 
 A page can contain text that tries to trick Claude. These limits bound what a
 fooled Claude can do, but on an allowed site it can still use ordinary

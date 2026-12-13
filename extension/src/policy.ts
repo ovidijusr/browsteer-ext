@@ -27,8 +27,8 @@ export interface Settings {
   allow: string[];
   block: string[];
   /**
-   * YOLO mode: no lock, no clock, no allowed list, no one-site-per-session, and
-   * Claude may open, close and switch tabs. Turned on only from the Settings page,
+   * YOLO mode: no pairing key, no lock, no clock, no allowed list, no one-site-per-session,
+   * and Claude may open, close and switch tabs. Turned on only from the Settings page,
    * after typing YOLO; the toolbar icon turns red while it is on.
    */
   yolo: boolean;

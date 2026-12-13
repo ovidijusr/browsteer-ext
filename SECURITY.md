@@ -12,7 +12,7 @@ help with the page I am looking at", and what it does not protect against.
 | Another browser extension | The bridge is bound to the first Browsteer extension that registers (`extensions` in `~/.browsteer/config.json`) and refuses others. The official store builds, listed in `STORE_EXTENSIONS` in `bridge/security.ts`, are trusted as well (none yet). Extensions can never act as a controller. |
 | Another device on the network | The bridge listens on `127.0.0.1` only. |
 | Another user account on this computer, or a process that cannot read your home folder | Controllers must present the secret in `~/.browsteer/token` (mode 600). |
-| A local program that reaches the bridge but has no pairing key | There is no default browser. Without `browser_pair` and the right key nothing is targeted, and a wrong key is not answered with a list of right ones. |
+| A local program that reaches the bridge but has no pairing key | There is no default browser unless the person turned on YOLO mode for a browser. Without `browser_pair` and the right key, non-YOLO browsers are never targeted, and a wrong key is not answered with a list of right ones. |
 | A page that addresses the extension directly | The manifest declares no `externally_connectable` and no web-accessible resources; settings messages are accepted from the extension's own pages only. |
 
 ## What limits a session that is let in
@@ -29,7 +29,7 @@ in the popup. Neither Claude nor the bridge has a message that alters them.
 | Passwords | always | Password field contents are masked in snapshots, form reports, reads and HTML. |
 | Commitment buttons | always | Controls named like delete, pay, send, or sign out, and real buttons with no name at all, are not activated by `browser_click` (by ref or by coordinates, including inside web components) or by Enter or Space in `browser_press`. The exception is a call that carries `confirm: true`, which Claude is instructed to set only after asking you. Enter in a form field is judged by the form's submit button. |
 | Working indicator | always | A bar across the top of the tab while requests arrive. Page styles cannot hide it, but a page script could remove the element, so the toolbar badge is the indicator to trust: it shows a ✓ exactly while Claude may act (bridge connected, access open) and nothing otherwise. |
-| YOLO mode | off | Removes the access window, the allowed-site list, read only, the one-site-per-session lock and the `browser_fetch` same-site rule, and lets Claude open, close and switch tabs. Blocked sites stay blocked. Turned on only from the Settings page after typing `YOLO`; the extension reports it to the bridge, which has no message to turn it on. While on, the toolbar icon is red with a hazard-tape band, and unblocking a site asks for confirmation. *Stop now* turns it off. |
+| YOLO mode | off | Removes the pairing key requirement (any local session auto-connects without learning the key, and loses access as soon as YOLO turns off), the access window, the allowed-site list, read only, the one-site-per-session lock and the `browser_fetch` same-site rule, and lets Claude open, close and switch tabs. Blocked sites stay blocked. Turned on only from the Settings page after typing `YOLO`; the extension reports it to the bridge, which has no message to turn it on. While on, the toolbar icon is red with a hazard-tape band, and unblocking a site asks for confirmation. *Stop now* turns it off. |
 
 These are enforced in the bridge:
 

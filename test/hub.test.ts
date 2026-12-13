@@ -1071,3 +1071,109 @@ describe("activity", () => {
     expect(r.silent).toBe(true);
   });
 });
+
+describe("keyless YOLO mode", () => {
+  const KEY_Y1 = "bst-yolo-1111-aaaa";
+  const KEY_Y2 = "bst-yolo-2222-bbbb";
+
+  async function openCtl() {
+    const c = new WebSocket(wsUrl());
+    const waits = new Map<string, (m: any) => void>();
+    let n = 0;
+    await waitOpen(c);
+    c.onmessage = (ev) => { const m = JSON.parse(String(ev.data)); waits.get(m.id)?.(m); waits.delete(m.id); };
+    c.send(JSON.stringify({ type: "hello", role: "control", token: token() }));
+    await Bun.sleep(60);
+    const call = (op: string, params: Record<string, unknown> = {}) => new Promise<{ ok: boolean; text: string }>((res) => {
+      const id = `yk-${++n}`;
+      waits.set(id, res);
+      c.send(JSON.stringify({ id, op, params }));
+    });
+    return { c, call };
+  }
+
+  async function openExt(key: string, browser: string, yolo: boolean, onOp?: (req: any) => any) {
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      const result = onOp ? onOp(req) : snapResult(`https://${browser}.example/`, 10);
+      b.send(JSON.stringify({ id: req.id, ok: true, result }));
+    };
+    b.send(JSON.stringify({ type: "register", key, browser, yolo }));
+    await Bun.sleep(60);
+    return b;
+  }
+
+  test("without YOLO, an unpaired session is still refused", async () => {
+    const { c, call } = await openCtl();
+    try {
+      const r = await call("snapshot");
+      expect(r.ok).toBe(false);
+      expect(r.text).toContain("Not paired");
+      const p = await call("pair", {});
+      expect(p.ok).toBe(false);
+      expect(p.text).toContain("No browser is in YOLO mode");
+    } finally { c.close(); }
+  });
+
+  test("a fresh session auto-connects to the sole YOLO browser without a key and never leaks the key", async () => {
+    const b = await openExt(KEY_Y1, "firefox", true);
+    const { c, call } = await openCtl();
+    try {
+      const s = await call("snapshot");
+      expect(s.ok).toBe(true);
+      expect(s.text).toContain("https://firefox.example/");
+      expect(s.text).not.toContain(KEY_Y1);
+
+      const p = await call("pair", {});
+      expect(p.ok).toBe(true);
+      expect(p.text).toContain("firefox (YOLO)");
+      expect(p.text).not.toContain(KEY_Y1);
+    } finally { c.close(); b.close(); await Bun.sleep(60); }
+  });
+
+  test("turning YOLO off unpairs keyless sessions immediately", async () => {
+    const b = await openExt(KEY_Y1, "firefox", true);
+    const { c, call } = await openCtl();
+    try {
+      expect((await call("snapshot")).ok).toBe(true);
+      b.send(JSON.stringify({ type: "yolo", on: false }));
+      await Bun.sleep(60);
+      const after = await call("snapshot");
+      expect(after.ok).toBe(false);
+      expect(after.text).toContain("Not paired");
+    } finally { c.close(); b.close(); await Bun.sleep(60); }
+  });
+
+  test("with two YOLO browsers, browser name selects one without a key and compare works keyless", async () => {
+    const b1 = await openExt(KEY_Y1, "firefox", true, (req) => req.op === "form"
+      ? { url: "https://shop.example/", title: "Shop", tabId: 10, count: 1, problems: 0, text: '[1] textbox "Email" =""' }
+      : snapResult("https://shop.example/", 10));
+    const b2 = await openExt(KEY_Y2, "chrome", true, (req) => req.op === "form"
+      ? { url: "https://shop.example/", title: "Shop", tabId: 20, count: 1, problems: 0, text: '[1] textbox "Email" =""' }
+      : snapResult("https://shop.example/", 20));
+    const { c, call } = await openCtl();
+    try {
+      const ambig = await call("snapshot");
+      expect(ambig.ok).toBe(false);
+      expect(ambig.text).toContain("Multiple browsers are in YOLO mode");
+      expect(ambig.text).toContain("firefox");
+      expect(ambig.text).toContain("chrome");
+      expect(ambig.text).not.toContain(KEY_Y1);
+      expect(ambig.text).not.toContain(KEY_Y2);
+
+      const one = await call("snapshot", { browser: "firefox" });
+      expect(one.ok).toBe(true);
+      expect(one.text).toContain("[firefox (YOLO)]");
+      expect(one.text).not.toContain(KEY_Y1);
+
+      const cmp = await call("compare", {});
+      expect(cmp.ok).toBe(true);
+      expect(cmp.text).toContain("Same in all 2 browsers");
+      expect(cmp.text).not.toContain(KEY_Y1);
+      expect(cmp.text).not.toContain(KEY_Y2);
+    } finally { c.close(); b1.close(); b2.close(); await Bun.sleep(60); }
+  });
+});

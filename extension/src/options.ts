@@ -260,7 +260,7 @@ function renderYolo(s: Status) {
   $("yoloHeadText").textContent = on ? "YOLO mode is on" : "YOLO mode";
   $("yoloIcon").hidden = !on;
   $("yoloLead").textContent = on
-    ? `Since ${clockAt(s.settings.yoloSince)}. Claude can use any site you haven't blocked, including email and banking, with no time limit.`
+    ? `Since ${clockAt(s.settings.yoloSince)}. Any local Claude session can connect without a key and use any site you haven't blocked, including email and banking, with no time limit.`
     : "Turns off every limit in this table at once. Use it only in a browser profile you can afford to lose.";
   $("yoloState").hidden = on;
   $("yoloOff").hidden = !on;

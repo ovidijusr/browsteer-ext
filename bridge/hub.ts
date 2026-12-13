@@ -35,6 +35,8 @@ interface Controller {
   activeKey: string | null;
   /** Every browser this session paired with (key → its tab state while another one is active). */
   paired: Map<string, TabState | null>;
+  /** Subset of `paired` reached without a pairing key (because the browser has YOLO mode on); dropped if YOLO turns off. */
+  autoPaired: Set<string>;
   pinnedTabId: number | null;
   lastUrl: string | null;
   autoPinned: boolean;      // we pinned it, the caller didn't
@@ -57,7 +59,7 @@ let seq = 0;
 const dialogNotes: string[] = [];
 
 function newController(): Controller {
-  return { activeKey: null, paired: new Map(), pinnedTabId: null, lastUrl: null, autoPinned: false, noAutoPin: false, lastOpMayNavigate: false, site: null, session: crypto.randomUUID().slice(0, 8) };
+  return { activeKey: null, paired: new Map(), autoPaired: new Set(), pinnedTabId: null, lastUrl: null, autoPinned: false, noAutoPin: false, lastOpMayNavigate: false, site: null, session: crypto.randomUUID().slice(0, 8) };
 }
 
 // ── Several browsers in one session ──────────────────────────────────────────
@@ -72,14 +74,50 @@ function switchTo(ctl: Controller, key: string): void {
   ctl.paired.set(key, null);
   ctl.activeKey = key;
 }
-const browserLabel = (key: string) => `${browsers.get(key)?.data.browserName ?? "browser"} (${key})`;
-/** A paired browser by its key or its name ("edge", "firefox"); only browsers this session paired with. */
+const yoloBrowsers = (): [string, Sock][] => [...browsers.entries()].filter(([, s]) => s.data.yolo);
+/** Attach a YOLO browser without a key; never leaks the key, and is dropped if YOLO turns off. */
+function rememberAutoPair(ctl: Controller, key: string): void {
+  if (ctl.paired.has(key)) return;
+  ctl.paired.set(key, freshTab());
+  ctl.autoPaired.add(key);
+  try { browsers.get(key)?.send(JSON.stringify({ type: "paired" })); } catch {}
+}
+function autoPair(ctl: Controller, key: string): void {
+  rememberAutoPair(ctl, key);
+  switchTo(ctl, key);
+}
+function unpair(ctl: Controller, key: string): void {
+  ctl.autoPaired.delete(key);
+  ctl.paired.delete(key);
+  if (ctl.activeKey !== key) return;
+  const next = [...ctl.paired.keys()].at(-1) ?? null;
+  if (next) {
+    Object.assign(ctl, ctl.paired.get(next) ?? freshTab());
+    ctl.paired.set(next, null);
+    ctl.activeKey = next;
+  } else {
+    Object.assign(ctl, freshTab());
+    ctl.activeKey = null;
+  }
+}
+/** Remove keyless pairings for `key` across every session (when YOLO turns off or the browser disconnects). */
+function dropAutoPaired(key: string): void {
+  for (const c of controllers) if (c.autoPaired.has(key)) unpair(c, key);
+}
+const browserLabel = (ctl: Controller, key: string) =>
+  `${browsers.get(key)?.data.browserName ?? "browser"} (${ctl.autoPaired.has(key) ? "YOLO" : key})`;
+/** A paired browser (or a connected YOLO browser) by its key or its name ("edge", "firefox"). */
 function resolveBrowser(ctl: Controller, name: string): string {
   if (ctl.paired.has(name)) return name;
   const want = name.trim().toLowerCase();
   const hits = [...ctl.paired.keys()].filter((k) => browsers.get(k)?.data.browserName === want);
   if (hits.length === 1) return hits[0];
-  const list = [...ctl.paired.keys()].map(browserLabel).join(", ") || "none";
+  if (hits.length === 0) {
+    const yHits = yoloBrowsers().filter(([, s]) => s.data.browserName === want);
+    if (yHits.length === 1) { rememberAutoPair(ctl, yHits[0][0]); return yHits[0][0]; }
+    if (yHits.length > 1) throw new Error(`Two YOLO browsers are '${want}'. Pass the key from the Browsteer popup to browser_pair({ key }) instead.`);
+  }
+  const list = [...ctl.paired.keys()].map((k) => browserLabel(ctl, k)).join(", ") || "none";
   throw new Error(hits.length > 1
     ? `Two paired browsers are '${want}'. Pass the key instead: ${list}.`
     : `No paired browser '${name}'. Paired in this session: ${list}. Pair another with browser_pair({ key }).`);
@@ -128,10 +166,25 @@ function driftRefusal(ctl: Controller, op: string, url: string | undefined, prev
 function targetSocket(ctl: Controller): Sock {
   if (ctl.activeKey) {
     const s = browsers.get(ctl.activeKey);
-    if (!s) throw new Error(`Paired browser '${ctl.activeKey}' is no longer connected. Re-open it and run browser_pair again.`);
+    if (s) return s;
+    if (ctl.autoPaired.has(ctl.activeKey)) unpair(ctl, ctl.activeKey);
+    else throw new Error(`Paired browser '${ctl.activeKey}' is no longer connected. Re-open it and run browser_pair again.`);
+  }
+  // A browser in YOLO mode accepts any local session without a pairing key.
+  const yolos = yoloBrowsers();
+  if (yolos.length === 1) {
+    const [key, s] = yolos[0];
+    autoPair(ctl, key);
     return s;
   }
-  // No key, no browser — even when only one is connected. The key is what the
+  if (yolos.length > 1) {
+    const names = yolos.map(([, s]) => s.data.browserName ?? "browser");
+    const unique = new Set(names).size === names.length;
+    throw new Error(unique
+      ? `Multiple browsers are in YOLO mode (${names.join(", ")}). Call browser_pair({ browser: "${names[0]}" }) or pass browser: "${names[0]}" to pick one.`
+      : `Multiple browsers are in YOLO mode (${names.join(", ")}). Ask the user for the pairing key shown in the Browsteer popup, then call browser_pair({ key }).`);
+  }
+  // No key and no YOLO browser — even when only one is connected. The key is what the
   // person hands over to grant access; guessing it for them would bypass that.
   if (browsers.size === 0)
     throw new Error("No browser connected. Open Chrome or Firefox with the Browsteer extension, then pair with its key via browser_pair.");
@@ -269,7 +322,7 @@ function execOp(ctl: Controller, op: string, p: any): Promise<Res> {
   return actionContext.run(whoFor(ctl), () => execQueued(ctl, op, p));
 }
 async function execQueued(ctl: Controller, op: string, p: any): Promise<Res> {
-  if (ctl.paired.size < 2) return execRouted(ctl, op, p);
+  if (ctl.paired.size < 2 && !p?.browser && op !== "compare") return execRouted(ctl, op, p);
   const prev = queues.get(ctl) ?? Promise.resolve();
   const run = prev.then(() => execRouted(ctl, op, p), () => execRouted(ctl, op, p));
   queues.set(ctl, run.catch(() => {}));
@@ -285,7 +338,7 @@ async function execRouted(ctl: Controller, op: string, p: any): Promise<Res> {
   switchTo(ctl, key);
   try {
     const r = await execOne(ctl, op, p);
-    return { ...r, text: `[${browserLabel(key)}]\n${r.text}` };
+    return { ...r, text: `[${browserLabel(ctl, key)}]\n${r.text}` };
   } finally { if (back && back !== key) switchTo(ctl, back); }
 }
 
@@ -391,11 +444,20 @@ async function compare(ctl: Controller, p: any): Promise<Res> {
   if (steps.length > 20) return fail("compare: at most 20 steps.");
   let keys: string[];
   try {
-    const names: string[] = Array.isArray(p.browsers) && p.browsers.length ? p.browsers.map(String) : [...ctl.paired.keys()];
-    keys = [...new Set(names.map((n) => resolveBrowser(ctl, n)))];
+    if (Array.isArray(p.browsers) && p.browsers.length) {
+      keys = [...new Set<string>(p.browsers.map((n: unknown) => resolveBrowser(ctl, String(n))))];
+    } else {
+      if (ctl.paired.size < 2) {
+        const yolos = yoloBrowsers();
+        if (ctl.paired.size + yolos.filter(([k]) => !ctl.paired.has(k)).length >= 2) {
+          for (const [k] of yolos) rememberAutoPair(ctl, k);
+        }
+      }
+      keys = [...ctl.paired.keys()];
+    }
   } catch (e: any) { return fail(e.message); }
   if (keys.length < 2) {
-    const list = [...ctl.paired.keys()].map(browserLabel).join(", ") || "none";
+    const list = [...ctl.paired.keys()].map((k) => browserLabel(ctl, k)).join(", ") || "none";
     return fail(`compare needs two or more paired browsers. Paired in this session: ${list}. Ask the user for the other browser's key and call browser_pair({ key }).`);
   }
   const t0 = performance.now();
@@ -405,11 +467,11 @@ async function compare(ctl: Controller, p: any): Promise<Res> {
     for (const key of keys) { switchTo(ctl, key); rows.push(await compareOne(ctl, key, steps, check, p.continue === true)); }
   } finally { if (back) switchTo(ctl, back); }
 
-  // Short labels: the browser's name, or its key when two share a name.
-  const nameOf = (k: string) => browsers.get(k)?.data.browserName ?? k;
-  const label = (k: string) => keys.filter((x) => nameOf(x) === nameOf(k)).length > 1 ? k : nameOf(k);
-  const head = rows.map((r) => `${browserLabel(r.key)}: ${r.outcome === "ok" ? r.summary : `${r.outcome === "refused" ? "refused" : "failed"}${steps.length ? ` (${r.summary})` : ""} — ${r.why}`}`);
-  const cols: Col[] = rows.filter((r) => r.outcome === "ok").map((r) => ({ label: label(r.key), row: r }));
+  // Short labels: the browser's name, or its key (or index for keyless YOLO) when two share a name.
+  const nameOf = (k: string) => browsers.get(k)?.data.browserName ?? (ctl.autoPaired.has(k) ? "browser" : k);
+  const label = (k: string, idx: number) => keys.filter((x) => nameOf(x) === nameOf(k)).length > 1 ? (ctl.autoPaired.has(k) ? `${nameOf(k)} #${idx + 1}` : k) : nameOf(k);
+  const head = rows.map((r) => `${browserLabel(ctl, r.key)}: ${r.outcome === "ok" ? r.summary : `${r.outcome === "refused" ? "refused" : "failed"}${steps.length ? ` (${r.summary})` : ""} — ${r.why}`}`);
+  const cols: Col[] = rows.filter((r) => r.outcome === "ok").map((r) => ({ label: label(r.key, keys.indexOf(r.key)), row: r }));
   const total = Math.round(performance.now() - t0);
   const top = `Compared ${keys.length} browsers (${check}${steps.length ? `, ${steps.length} step${steps.length === 1 ? "" : "s"} each` : ""}) in ${total} ms`;
   logAction({ tab_url: cols[0]?.row.state?.url, tool: "compare", value: keys.map(nameOf).join(" | "), ok: cols.length === keys.length, element_count: keys.length, detail: { check, steps: steps.length, outcomes: rows.map((r) => r.outcome), ms: total } });
@@ -458,21 +520,54 @@ async function execOne(ctl: Controller, op: string, p: any): Promise<Res> {
   ctl.lastOpMayNavigate = MAY_NAVIGATE.has(op);
   switch (op) {
     case "pair": {
-      if (!browsers.has(p.key)) {
-        // Never list the keys that are connected: that would hand them to anyone who asks.
-        return fail(browsers.size
-          ? `No browser with key '${p.key}'. Check the key in the Browsteer popup; it changes when the user chooses "New key".`
-          : `No browser with key '${p.key}', and none are connected. Open Chrome or Firefox with the extension.`);
+      const rawKey = typeof p.key === "string" ? p.key.trim() : "";
+      const rawBrowser = typeof p.browser === "string" ? p.browser.trim().toLowerCase() : "";
+      let key = rawKey;
+      let viaYolo = false;
+      if (key) {
+        if (!browsers.has(key)) {
+          // Never list the keys that are connected: that would hand them to anyone who asks.
+          return fail(browsers.size
+            ? `No browser with key '${key}'. Check the key in the Browsteer popup; it changes when the user chooses "New key".`
+            : `No browser with key '${key}', and none are connected. Open Chrome or Firefox with the extension.`);
+        }
+        ctl.autoPaired.delete(key); // explicit key upgrades any earlier keyless YOLO pairing
+        switchTo(ctl, key);
+        // Tell that browser a session paired with it (the setup guide waits for this). No details about the session.
+        try { browsers.get(key)!.send(JSON.stringify({ type: "paired" })); } catch {}
+      } else {
+        const yolos = yoloBrowsers();
+        if (rawBrowser) {
+          const hits = yolos.filter(([, s]) => s.data.browserName === rawBrowser);
+          if (hits.length === 0)
+            return fail(`No browser '${p.browser}' is in YOLO mode. Ask the user for its pairing key, or turn on YOLO mode in its Browsteer Settings.`);
+          if (hits.length > 1)
+            return fail(`Two YOLO browsers are '${rawBrowser}'. Ask the user for the pairing key shown in the Browsteer popup and call browser_pair({ key }).`);
+          key = hits[0][0];
+        } else if (yolos.length === 1) {
+          key = yolos[0][0];
+        } else if (yolos.length > 1) {
+          const names = yolos.map(([, s]) => s.data.browserName ?? "browser");
+          const unique = new Set(names).size === names.length;
+          return fail(unique
+            ? `Multiple browsers are in YOLO mode (${names.join(", ")}). Call browser_pair({ browser: "${names[0]}" }) to pick one.`
+            : `Multiple browsers are in YOLO mode (${names.join(", ")}). Ask the user for the pairing key shown in the Browsteer popup and call browser_pair({ key }).`);
+        } else {
+          return fail(browsers.size
+            ? "No browser is in YOLO mode. Ask the user for the pairing key shown in the Browsteer popup, then call browser_pair({ key })."
+            : "No browser connected. Open Chrome or Firefox with the Browsteer extension.");
+        }
+        viaYolo = !ctl.paired.has(key) || ctl.autoPaired.has(key);
+        autoPair(ctl, key);
       }
-      switchTo(ctl, p.key);
-      // Tell that browser a session paired with it (the setup guide waits for this). No details about the session.
-      try { browsers.get(p.key)!.send(JSON.stringify({ type: "paired" })); } catch {}
-      const note = extensionVersionNote(browsers.get(p.key)!.data.extVersion);
+      const note = extensionVersionNote(browsers.get(key)!.data.extVersion);
       const all = [...ctl.paired.keys()];
+      const other = all.find((k) => k !== key) ?? all[0];
+      const otherRef = browsers.get(other)?.data.browserName ?? (ctl.autoPaired.has(other) ? "browser" : other);
       const several = all.length > 1
-        ? `\nThis session now has ${all.length} browsers: ${all.map(browserLabel).join(", ")}. The last one paired is the default; pass browser:"${browsers.get(all[0])?.data.browserName ?? all[0]}" (a name or a key) to any tool to use another.`
+        ? `\nThis session now has ${all.length} browsers: ${all.map((k) => browserLabel(ctl, k)).join(", ")}. The last one paired is the default; pass browser:"${otherRef}" (a name or a key) to any tool to use another.`
         : "";
-      return ok(`Paired with ${browserLabel(p.key)}.${several}${note ? `\n${note}` : ""}`);
+      return ok(`Paired with ${browserLabel(ctl, key)}${viaYolo ? " (no key needed)" : ""}.${several}${note ? `\n${note}` : ""}`);
     }
     case "snapshot": {
       try {
@@ -1028,11 +1123,12 @@ if (process.argv.includes("--stop")) {
               return deny(`This hub is bound to another extension. Add "${ws.data.origin}" to "extensions" in ${join(DATA_DIR, "config.json")} to allow this one.`, { code: "untrusted", origin: ws.data.origin }); }
             if (verdict === "first") { updateConfig({ extensions: [ws.data.origin] }); console.error(`[hub] bound to extension ${ws.data.origin} (saved in config.json)`); }
             if (!/^bst(-[a-z0-9]{4}){3}$/.test(msg.key)) return deny("Pairing key has the wrong format. Update the extension.");
-            if (ws.data.key && browsers.get(ws.data.key) === ws) browsers.delete(ws.data.key); // New key: the old one stops working
+            if (ws.data.key && browsers.get(ws.data.key) === ws) { browsers.delete(ws.data.key); dropAutoPaired(ws.data.key); } // New key: the old one stops working
             ws.data.role = "extension"; ws.data.key = msg.key; browsers.set(msg.key, ws);
             ws.data.extVersion = typeof msg.version === "string" ? msg.version : null;
             ws.data.browserName = typeof msg.browser === "string" && /^[a-z]{2,12}$/.test(msg.browser) ? msg.browser : null;
             ws.data.yolo = msg.yolo === true;
+            if (!ws.data.yolo) dropAutoPaired(msg.key);
             console.error(`[hub] browser registered (extension v${ws.data.extVersion ?? "?"})`);
             // The popup shows a version mismatch, and the semantic-targeting state (never the API key).
             // The folder lets the popup write an exact "update Browsteer" prompt; it is only shown to the person.
@@ -1096,14 +1192,14 @@ if (process.argv.includes("--stop")) {
           }
           // The person chose "Let Claude switch site": sessions paired with this browser may start over on a new site.
           // YOLO mode switched in the extension's Settings: only the browser itself can say so.
-          if (msg.type === "yolo" && ws.data.role === "extension") { ws.data.yolo = msg.on === true; console.error(`[hub] YOLO mode ${ws.data.yolo ? "ON" : "off"} for a browser`); return; }
+          if (msg.type === "yolo" && ws.data.role === "extension") { ws.data.yolo = msg.on === true; if (!ws.data.yolo && ws.data.key) dropAutoPaired(ws.data.key); console.error(`[hub] YOLO mode ${ws.data.yolo ? "ON" : "off"} for a browser`); return; }
           if (msg.type === "unlock" && ws.data.role === "extension") { for (const c of controllers) if (c.paired.has(ws.data.key!)) c.site = null; return; }
           if (ws.data.role === "extension") { const pr = pending.get(msg.id); if (!pr || pr.sock !== ws) return; clearTimeout(pr.timer); pending.delete(msg.id); if (msg.ok) { if (Array.isArray(msg.result?._dialogs)) dialogNotes.push(...msg.result._dialogs); pr.resolve(msg.result); } else pr.reject(new Error(msg.error ?? "unknown extension error")); return; }
           if (ws.data.role === "control" && typeof msg.op === "string") { execOp(ws.data.ctl!, msg.op, msg.params ?? {}).then((r) => { const text = dialogNotes.length ? `${r.text}\n⚠ Page dialog${dialogNotes.length > 1 ? "s" : ""}: ${dialogNotes.splice(0).join(" · ")}` : r.text; try { ws.send(JSON.stringify({ id: msg.id, ok: !r.isError, text })); } catch {} }); return; }
         },
         close(ws) {
           if (ws.data.ctl) controllers.delete(ws.data.ctl);
-          if (ws.data.role === "extension" && ws.data.key && browsers.get(ws.data.key) === ws) { browsers.delete(ws.data.key); console.error("[hub] browser disconnected"); }
+          if (ws.data.role === "extension" && ws.data.key && browsers.get(ws.data.key) === ws) { browsers.delete(ws.data.key); dropAutoPaired(ws.data.key); console.error("[hub] browser disconnected"); }
         },
       },
     });

@@ -16,6 +16,7 @@ type Act = { label: string; type: string; extra?: Record<string, unknown>; icon?
 type Card = { bar: Tone; tone: Tone; icon: IconName; state: string; host?: string; pill?: string; pillOk?: boolean; detail?: string; time?: string; note?: string; links?: boolean };
 
 let key = "";
+let yoloActive = false;
 let bridgeDir: string | null = null;
 let updateFix: "prompt" | "check" | "reload" = "prompt";
 let acts: { primary?: Act; secondary?: Act } = {};
@@ -44,7 +45,7 @@ function card(s: Status): Card {
   const elsewhere = s.settings.yolo ? " YOLO mode is still on for every other site." : s.armed ? ` Your ${site?.blocked ? "other " : ""}allowed sites stay open ${openFor(s)}.` : "";
   if (s.settings.yolo && !site?.blocked) return {
     bar: "yolo", tone: "danger", icon: "danger", state: site ? "Claude has full control here" : "Not a website", host: host || undefined,
-    detail: site ? "It can read and change this site, move to any unblocked site, and open or close tabs. No time limit." : "It can read and change any unblocked site, and open or close tabs. No time limit.", note: pairing,
+    detail: site ? "It can read and change this site, move to any unblocked site, and open or close tabs. No pairing key or time limit." : "It can read and change any unblocked site, and open or close tabs. No pairing key or time limit.", note: pairing,
   };
   if (s.refused && !s.connected) return { bar: "off", tone: "off", icon: "plug", state: "This bridge doesn't trust this browser yet", detail: "The bridge on this computer only works with the extensions on its list. Add this one:" };
   if (!s.connected && !s.setupDone) return { bar: "off", tone: "off", icon: "plug", state: "Not set up", detail: "Finish setup to connect Claude Code to this browser." };
@@ -109,8 +110,13 @@ function paintButton(id: string, a: Act | undefined) {
 function render(s: Status | null) {
   if (!s) return;
   key = s.key;
-  $("cmd").textContent = command(s.key).trim();
-  $("copy").setAttribute("aria-label", `Copy the command /browse ${s.key}`);
+  yoloActive = !!s.settings.yolo;
+  const cmdText = yoloActive ? "/browse" : command(s.key).trim();
+  $("handoffLabel").textContent = yoloActive ? "No pairing key needed in YOLO mode" : "Paste into Claude Code, then add your task";
+  $("cmd").textContent = cmdText;
+  $("copy").setAttribute("aria-label", `Copy the command ${cmdText}`);
+  show("regen", !yoloActive);
+  if (yoloActive) show("regenAsk", false);
 
   const c = card(s);
   $("bar").dataset.tone = s.settings.yolo ? "yolo" : c.bar;
@@ -278,8 +284,8 @@ for (const r of document.querySelectorAll<HTMLInputElement>("input[name=mode]"))
 }
 
 $("copy").addEventListener("click", async () => {
-  if (!key) return;
-  await copyWithFeedback($("copyLabel"), command(key));
+  if (!yoloActive && !key) return;
+  await copyWithFeedback($("copyLabel"), yoloActive ? "/browse " : command(key));
   setIcon($("copyIcon"), "open");
   setTimeout(() => setIcon($("copyIcon"), "copy"), 1600);
 });

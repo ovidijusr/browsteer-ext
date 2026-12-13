@@ -71,10 +71,10 @@
       <button class="btn" id="secondary" type="button" hidden></button>
     </div>
 
-    <!-- Hand-off: the command with this browser's key. -->
+    <!-- Hand-off: the command with this browser's key (or bare /browse in YOLO mode). -->
     <div class="handoff">
       <div class="label-row">
-        <p class="label">Paste into Claude Code, then add your task</p>
+        <p class="label" id="handoffLabel">Paste into Claude Code, then add your task</p>
         <button class="link quiet" id="regen" type="button">New key</button>
       </div>
       <button class="cmdbox" id="copy" type="button">
