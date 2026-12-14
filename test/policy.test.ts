@@ -75,10 +75,22 @@ describe("the gate", () => {
   });
   test("read-only lets reads through and stops everything else", () => {
     const ro = { ...ok, readOnly: true };
-    for (const op of ["snapshot", "read", "links", "form", "html", "scan"]) expect(refusal(ro, op, {}, "example.com", NOW)).toBe(null);
-    for (const op of ["click", "fill", "select", "press", "type", "navigate", "dialogs"]) expect(refusal(ro, op, {}, "example.com", NOW)).toContain("read-only");
+    for (const op of ["snapshot", "read", "links", "form", "html", "scan", "waitFor"]) expect(refusal(ro, op, {}, "example.com", NOW)).toBe(null);
+    for (const op of ["click", "fill", "select", "press", "type", "navigate", "dialogs", "batch"]) expect(refusal(ro, op, {}, "example.com", NOW)).toContain("read-only");
     expect(refusal(ro, "fetch", { method: "GET" }, "example.com", NOW)).toBe(null);
     expect(refusal(ro, "fetch", { method: "POST" }, "example.com", NOW)).toContain("read-only");
+    expect(refusal(ro, "fetchBatch", { items: [{ url: "https://example.com/a" }, { url: "https://example.com/b", method: "GET" }, { url: "https://example.com/c", method: "HEAD" }] }, null, NOW)).toBe(null);
+    for (const method of ["POST", "PUT", "PATCH"]) {
+      expect(refusal(ro, "fetchBatch", { items: [{ url: "https://example.com/a", method: "GET" }, { url: "https://example.com/b", method }] }, null, NOW)).toContain("read-only");
+    }
+  });
+  test("fetchBatch defers per-item host checks when host is null, but still gates lock and explicit hosts", () => {
+    const items = [{ url: "https://example.com/a" }];
+    expect(refusal(ok, "fetchBatch", { items }, null, NOW)).toBe(null);
+    expect(refusal(ok, "fetchBatch", { items }, "mail.test", NOW)).toContain("mail.test is not on the user's allowed list");
+    expect(refusal({ ...ok, block: ["blocked.test"] }, "fetchBatch", { items }, "blocked.test", NOW)).toContain("blocked list");
+    expect(refusal({ ...ok, armedUntil: 0 }, "fetchBatch", { items }, null, NOW)).toContain("locked");
+    expect(refusal({ ...ok, armedUntil: NOW - 1 }, "fetchBatch", { items }, null, NOW)).toContain("locked");
   });
   test("an op this file has never heard of counts as a write", () => {
     expect(isWrite("something_new", {})).toBe(true);

@@ -25,6 +25,8 @@ const BROWSER_NAME = isFirefox ? "firefox"
 let ws: WebSocket | null = null;
 // The bridge's version, as the hub reported it on registering (null for hubs before 2.0.0).
 let hubVersion: string | null = null;
+// Oldest extension version the hub considers protocol-compatible (null for hubs before 2.3.0).
+let minExtVersion: string | null = null;
 /** The Browsteer folder on this computer, as the hub reported it (for the update prompt). */
 let bridgeDir: string | null = null;
 const MY_VERSION: string = ext.runtime.getManifest().version;
@@ -143,9 +145,107 @@ type ReqEntry = { id: string; tabId: number; ts: number; method: string; url: st
 const REQ_MAX = 300;
 const reqLog: ReqEntry[] = [];
 const reqById = new Map<string, ReqEntry>();
+// Per-tab in-flight request tracking (for networkIdleMs) and content-script readiness waiters.
+const inflightByTab = new Map<number, Set<string>>();
+const idleWaiters = new Map<number, Set<() => void>>();
+const readyWaiters = new Map<number, Set<() => void>>();
+
+function notifyIdle(tabId: number) {
+  const waiters = idleWaiters.get(tabId);
+  if (!waiters) return;
+  for (const fn of [...waiters]) fn();
+}
+
+function finishInflight(tabId: number, requestId: string) {
+  const set = inflightByTab.get(tabId);
+  if (!set || !set.delete(requestId)) return;
+  if (set.size === 0) {
+    inflightByTab.delete(tabId);
+    notifyIdle(tabId);
+  }
+}
+
+function waitNetworkIdle(tabId: number, idleMs: number, timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let done = false;
+    const cleanup = () => {
+      done = true;
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      clearTimeout(overallTimer);
+      const set = idleWaiters.get(tabId);
+      if (set) {
+        set.delete(check);
+        if (set.size === 0) idleWaiters.delete(tabId);
+      }
+    };
+    const check = () => {
+      if (done) return;
+      const count = inflightByTab.get(tabId)?.size ?? 0;
+      if (count > 0) {
+        if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      } else if (!idleTimer) {
+        idleTimer = setTimeout(() => { cleanup(); resolve(); }, idleMs);
+      }
+    };
+    const overallTimer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`Timed out waiting for network idle (${idleMs}ms)`));
+    }, Math.max(0, timeoutMs));
+    let set = idleWaiters.get(tabId);
+    if (!set) { set = new Set(); idleWaiters.set(tabId, set); }
+    set.add(check);
+    check();
+  });
+}
+
+function markTabReady(tabId: number) {
+  const waiters = readyWaiters.get(tabId);
+  if (!waiters) return;
+  readyWaiters.delete(tabId);
+  for (const fn of waiters) fn();
+}
+
+function waitTabReady(tabId: number, timeoutMs = 8000): Promise<boolean> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ready: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      const set = readyWaiters.get(tabId);
+      if (set) {
+        set.delete(onReady);
+        if (set.size === 0) readyWaiters.delete(tabId);
+      }
+      resolve(ready);
+    };
+    const onReady = () => finish(true);
+    const timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
+    let set = readyWaiters.get(tabId);
+    if (!set) { set = new Set(); readyWaiters.set(tabId, set); }
+    set.add(onReady);
+  });
+}
+
+ext.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.status === "complete") markTabReady(tabId);
+});
+ext.tabs.onRemoved.addListener((tabId) => {
+  inflightByTab.delete(tabId);
+  idleWaiters.delete(tabId);
+  readyWaiters.delete(tabId);
+});
+
 try {
   ext.webRequest.onBeforeRequest.addListener(
     (d: any) => {
+      if (d.tabId >= 0) {
+        let set = inflightByTab.get(d.tabId);
+        if (!set) { set = new Set(); inflightByTab.set(d.tabId, set); }
+        set.add(d.requestId);
+        notifyIdle(d.tabId);
+      }
       if (d.tabId < 0 || !isArmed(settings) || !siteAllowed(settings, hostOf(d.url))) return;
       const e: ReqEntry = { id: d.requestId, tabId: d.tabId, ts: d.timeStamp, method: d.method, url: d.url, type: d.type };
       reqLog.push(e); reqById.set(e.id, e);
@@ -154,9 +254,17 @@ try {
     { urls: ["<all_urls>"], types: ["xmlhttprequest", "main_frame", "sub_frame"] },
   );
   ext.webRequest.onCompleted.addListener(
-    (d: any) => { const e = reqById.get(d.requestId); if (e) { e.status = d.statusCode; e.mime = (d.responseHeaders ?? []).find((h: any) => h.name.toLowerCase() === "content-type")?.value; } },
+    (d: any) => {
+      if (d.tabId >= 0) finishInflight(d.tabId, d.requestId);
+      const e = reqById.get(d.requestId);
+      if (e) { e.status = d.statusCode; e.mime = (d.responseHeaders ?? []).find((h: any) => h.name.toLowerCase() === "content-type")?.value; }
+    },
     { urls: ["<all_urls>"] },
     ["responseHeaders"],
+  );
+  ext.webRequest.onErrorOccurred.addListener(
+    (d: any) => { if (d.tabId >= 0) finishInflight(d.tabId, d.requestId); },
+    { urls: ["<all_urls>"] },
   );
 } catch (e) { log("webRequest unavailable", e); }
 
@@ -190,7 +298,7 @@ async function unreachableTab(tabId: number, cause: any): Promise<string> {
     return `This tab (${url}) is a browser page that extensions cannot read. Switch to a normal web page, or browser_navigate to one.`;
   }
   if (!/Receiving end does not exist|Could not establish connection/i.test(String(cause?.message ?? cause))) return String(cause?.message ?? cause);
-  return `The page in this tab (${url || "unknown"}) has not loaded Browsteer yet — it was open before the extension was installed or updated, or is still loading. Reload the tab (browser_navigate to its URL) and try again.`;
+  return `The page in this tab (${url || "unknown"}) has not loaded Browsteer yet — it is still loading, or was open before the extension was installed/updated. Wait briefly with browser_wait_for, or reload the tab only if it was already open before install.`;
 }
 
 // ── Redirects, one checked hop at a time ─────────────────────────────────────
@@ -230,6 +338,30 @@ async function followSafely<T>(start: string, check: (url: string) => void, run:
   throw new Error(`Gave up after ${MAX_HOPS} redirects, at ${url}.`);
 }
 
+async function doFetch(
+  item: { url?: string; method?: string; headers?: Record<string, string>; body?: string },
+  checkUrl: (url: string) => void,
+  followRedirects: boolean,
+) {
+  const startUrl = String(item?.url ?? "");
+  checkUrl(startUrl);
+  const method = String(item?.method ?? "GET").toUpperCase();
+  const one = (url: string, redirect: RequestRedirect) => fetch(url, {
+    method,
+    credentials: "include",
+    headers: item?.headers ?? {},
+    body: method === "GET" || method === "HEAD" ? undefined : item?.body,
+    redirect,
+  });
+  const res = followRedirects
+    ? await one(startUrl, "follow")
+    : await followSafely(startUrl, checkUrl, (u) => one(u, "error"));
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000) as unknown as number[]);
+  return { status: res.status, contentType: res.headers.get("content-type") ?? "", finalUrl: res.url, size: bytes.length, bodyBase64: btoa(bin) };
+}
+
 // ── WebSocket link ────────────────────────────────────────────────────────────
 // Retry quickly at first (the bridge usually starts seconds after the browser),
 // then back off so an absent bridge costs one quiet attempt every 15 s.
@@ -246,6 +378,7 @@ function connect() {
     attempt = 0;
     const key = await getKey();
     hubVersion = null;
+    minExtVersion = null;
     bridgeDir = null;
     await settingsReady;
     ws?.send(JSON.stringify({ type: "register", key, version: MY_VERSION, browser: BROWSER_NAME, yolo: settings.yolo }));
@@ -275,7 +408,7 @@ function connect() {
       }
       return;
     }
-    if ((req as any).type === "registered") { refused = null; hubVersion = typeof (req as any).hubVersion === "string" ? (req as any).hubVersion : null; bridgeDir = typeof (req as any).dir === "string" ? (req as any).dir : null; jev = readJev((req as any).jev); return; }
+    if ((req as any).type === "registered") { refused = null; hubVersion = typeof (req as any).hubVersion === "string" ? (req as any).hubVersion : null; minExtVersion = typeof (req as any).minExtVersion === "string" ? (req as any).minExtVersion : null; bridgeDir = typeof (req as any).dir === "string" ? (req as any).dir : null; jev = readJev((req as any).jev); return; }
     if ((req as any).type === "jev" || (req as any).type === "models" || (req as any).type === "targetingTest" || (req as any).type === "activity") {
       if ((req as any).type === "jev") jev = readJev(req);
       hubWaiters.get((req as any).type)?.splice(0).forEach((f) => f(req));
@@ -323,7 +456,11 @@ function connect() {
         const url = String(req.params?.url ?? "about:blank");
         if (url !== "about:blank") gate(hostOf(url)); else gate(null);
         const t = await ext.tabs.create({ url, active: req.params?.background !== true });
-        ws?.send(JSON.stringify({ id: req.id, ok: true, result: { tabId: t.id, url } }));
+        let ready: boolean | undefined;
+        if (url !== "about:blank" && req.params?.wait !== false && t.id != null) {
+          ready = await waitTabReady(t.id, Math.min(Math.max(100, Number(req.params?.timeoutMs ?? 8000) || 8000), 30_000));
+        }
+        ws?.send(JSON.stringify({ id: req.id, ok: true, result: { tabId: t.id, url, ...(ready !== undefined ? { ready } : {}) } }));
         return;
       }
       if (req.op === "closeTab" || req.op === "focusTab") {
@@ -338,26 +475,41 @@ function connect() {
       }
       if (req.op === "fetch" && req.params?.fromPage) req.op = "pageFetch"; // run in the tab, as the page
       if (req.op === "fetch") {
-        gate(hostOf(req.params?.url));
-        sameSession(req.params?.url, "that address");
-        const method = String(req.params.method ?? "GET").toUpperCase();
-        const one = (url: string, redirect: RequestRedirect) => fetch(url, {
-          method,
-          credentials: "include",
-          headers: req.params.headers ?? {},
-          body: method === "GET" || method === "HEAD" ? undefined : req.params.body,
-          redirect,
-        });
-        const res = req.params.followRedirects === true
-          ? await one(String(req.params.url), "follow")
-          : await followSafely(String(req.params.url), (u) => { gate(hostOf(u)); sameSession(u, "that address"); }, (u) => one(u, "error"));
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        let bin = "";
-        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000) as unknown as number[]);
-        ws?.send(JSON.stringify({
-          id: req.id, ok: true,
-          result: { status: res.status, contentType: res.headers.get("content-type") ?? "", finalUrl: res.url, size: bytes.length, bodyBase64: btoa(bin) },
-        }));
+        const res = await doFetch(
+          req.params ?? {},
+          (u) => { gate(hostOf(u)); sameSession(u, "that address"); },
+          req.params?.followRedirects === true,
+        );
+        ws?.send(JSON.stringify({ id: req.id, ok: true, result: res }));
+        return;
+      }
+      if (req.op === "fetchBatch") {
+        gate(null);
+        const items: any[] = Array.isArray(req.params?.items) ? req.params.items : [];
+        const concurrency = Math.min(Math.max(1, Number(req.params?.concurrency ?? 6) || 6), 10);
+        const followRedirects = req.params?.followRedirects === true;
+        const results: any[] = new Array(items.length);
+        let nextIdx = 0;
+        const worker = async () => {
+          while (true) {
+            const idx = nextIdx++;
+            if (idx >= items.length) return;
+            const item = items[idx] ?? {};
+            const checkItem = (u: string) => {
+              const no = refusal(settings, "fetch", item, hostOf(u));
+              if (no) throw new Error(no);
+              sameSession(u, "that address");
+            };
+            try {
+              const res = await doFetch(item, checkItem, followRedirects);
+              results[idx] = { ok: true, url: item.url, ...res };
+            } catch (e: any) {
+              results[idx] = { ok: false, url: item?.url, error: String(e?.message ?? e) };
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
+        ws?.send(JSON.stringify({ id: req.id, ok: true, result: { results } }));
         return;
       }
       const tabId = await targetTabId(req.params);
@@ -369,26 +521,107 @@ function connect() {
         if (hostOf(tabUrl)) { gate(hostOf(tabUrl)); sameSession(tabUrl, "this tab"); }
         gate(hostOf(req.params?.url));
         sameSession(req.params?.url, "that address");
+        const shouldWait = req.params?.wait !== false;
+        const waitMs = Math.min(Math.max(100, Number(req.params?.timeoutMs ?? 8000) || 8000), 30_000);
+        const readyP = shouldWait ? waitTabReady(tabId, waitMs) : null;
         await ext.tabs.update(tabId, { url: req.params.url });
-        ws?.send(JSON.stringify({ id: req.id, ok: true, result: { url: req.params.url, tabId } }));
+        const ready = readyP ? await readyP : undefined;
+        ws?.send(JSON.stringify({ id: req.id, ok: true, result: { url: req.params.url, tabId, ...(ready !== undefined ? { ready } : {}) } }));
         return;
       }
       gate(hostOf(tabUrl));
       sameSession(tabUrl, "this tab");
+      if (req.op === "waitFor") {
+        const t0 = Date.now();
+        const p = req.params ?? {};
+        const rawTimeout = Number(p.timeoutMs ?? 10_000);
+        const timeoutMs = Math.min(Math.max(Number.isFinite(rawTimeout) ? rawTimeout : 10_000, 100), 30_000);
+        const end = t0 + timeoutMs;
+        const hasDomCond = Boolean(
+          p.text || p.textGone || p.selector || p.selectorGone || (p.enabled != null && p.enabled !== "") || p.urlIncludes,
+        );
+        let curUrl = tabUrl;
+        if (hasDomCond) {
+          let matched = false;
+          let lastConnErr: any = null;
+          while (Date.now() < end) {
+            let tabInfo: any = null;
+            try { tabInfo = await ext.tabs.get(tabId); } catch {}
+            if (tabInfo?.url) curUrl = tabInfo.url;
+            if (!curUrl && tabInfo?.status === "loading") {
+              await waitTabReady(tabId, Math.max(200, end - Date.now()));
+              continue;
+            }
+            gate(hostOf(curUrl));
+            sameSession(curUrl, "this tab");
+            try {
+              const resp: any = await ext.tabs.sendMessage(tabId, {
+                op: "waitFor",
+                params: { ...p, expectHost: hostOf(curUrl), timeoutMs: Math.max(100, end - Date.now()) },
+              });
+              if (resp?.ok) {
+                if (typeof resp.result?.url === "string") curUrl = resp.result.url;
+                matched = true;
+                break;
+              }
+              throw new Error(resp?.error ?? "waitFor failed");
+            } catch (e: any) {
+              const msg = String(e?.message ?? e);
+              if (/Receiving end does not exist|Could not establish connection|message channel closed|disconnected port/i.test(msg)) {
+                lastConnErr = e;
+                if (Date.now() >= end) break;
+                await waitTabReady(tabId, Math.max(200, end - Date.now()));
+                continue;
+              }
+              throw e;
+            }
+          }
+          if (!matched) {
+            throw new Error(lastConnErr ? await unreachableTab(tabId, lastConnErr) : `Timed out waiting for condition (${timeoutMs}ms).`);
+          }
+        }
+        const netIdle = Number(p.networkIdleMs ?? 0);
+        if (Number.isFinite(netIdle) && netIdle > 0) {
+          await waitNetworkIdle(tabId, Math.min(netIdle, 10_000), Math.max(100, end - Date.now()));
+        }
+        try { curUrl = (await ext.tabs.get(tabId)).url ?? curUrl; } catch {}
+        ws?.send(JSON.stringify({ id: req.id, ok: true, result: { matched: true, waitedMs: Date.now() - t0, url: curUrl, tabId } }));
+        return;
+      }
       if (req.op === "pageFetch") { gate(hostOf(req.params?.url)); sameSession(req.params?.url, "that address"); }
       // The page may have moved on since the check above; the content script
       // compares this with where it actually is before doing anything.
       req.params = { ...(req.params ?? {}), expectHost: hostOf(tabUrl) };
       let resp: any;
+      const relay = (params: any) => ext.tabs.sendMessage(tabId, { op: req.op, params });
+      const runRelay = () => req.op === "pageFetch" && req.params.followRedirects !== true
+        // Same hop-by-hop rule when the request is made by the page itself.
+        ? followSafely(String(req.params.url), (u) => { gate(hostOf(u)); sameSession(u, "that address"); },
+            async (u) => { const r: any = await relay({ ...req.params, url: u }); if (!r?.ok) throw new Error(r?.error ?? "request failed"); return r; })
+        : relay(req.params);
       try {
-        const relay = (params: any) => ext.tabs.sendMessage(tabId, { op: req.op, params });
-        resp = req.op === "pageFetch" && req.params.followRedirects !== true
-          // Same hop-by-hop rule when the request is made by the page itself.
-          ? await followSafely(String(req.params.url), (u) => { gate(hostOf(u)); sameSession(u, "that address"); },
-              async (u) => { const r: any = await relay({ ...req.params, url: u }); if (!r?.ok) throw new Error(r?.error ?? "request failed"); return r; })
-          : await relay(req.params);
+        resp = await runRelay();
       } catch (e: any) {
-        throw new Error(await unreachableTab(tabId, e));
+        if (/Receiving end does not exist|Could not establish connection/i.test(String(e?.message ?? e))) {
+          let loading = false;
+          try { loading = (await ext.tabs.get(tabId)).status === "loading"; } catch {}
+          if (loading) {
+            await waitTabReady(tabId, 5000);
+            try { tabUrl = (await ext.tabs.get(tabId)).url ?? tabUrl; } catch {}
+            gate(hostOf(tabUrl));
+            sameSession(tabUrl, "this tab");
+            req.params = { ...req.params, expectHost: hostOf(tabUrl) };
+            try {
+              resp = await runRelay();
+            } catch (e2: any) {
+              throw new Error(await unreachableTab(tabId, e2));
+            }
+          } else {
+            throw new Error(await unreachableTab(tabId, e));
+          }
+        } else {
+          throw new Error(await unreachableTab(tabId, e));
+        }
       }
       // Tell the hub which tab actually served this op, so it can auto-pin and
       // detect drift instead of silently answering about a different page.
@@ -455,6 +688,7 @@ async function status() {
     connected,
     version: MY_VERSION,
     hubVersion,
+    minExtVersion,
     bridgeDir,
     firefox: isFirefox,
     settings,
@@ -470,6 +704,10 @@ const without = (list: string[], host: string) => list.filter((e) => e !== host)
 
 ext.runtime.onMessage.addListener((msg: any, sender: any, send: (r: unknown) => void) => {
   if (!msg || typeof msg.type !== "string") return false;
+  if (msg.type === "contentReady" && sender?.id === ext.runtime.id && typeof sender?.tab?.id === "number") {
+    markTabReady(sender.tab.id);
+    return false;
+  }
   const fromOwnPage = sender?.id === ext.runtime.id && !sender?.tab || String(sender?.url ?? "").startsWith(ext.runtime.getURL(""));
   if (!fromOwnPage) return false;
   if ("host" in msg) { msg.host = hostOf(`https://${String(msg.host)}`); if (!msg.host) return false; }

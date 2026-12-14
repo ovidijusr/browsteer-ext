@@ -19,7 +19,7 @@ import { THRESHOLDS, MEMO, JEV_OFF, TYPESAFE_ENV_FILE, jevEnabled, jevState, rem
 import { KEYS_FILE, PRESETS, TYPESAFE_MODEL, buildProvider, checkBaseUrl, isPreset, listModels, loadKey, removeKey, saveKey, targetingConfig, targetingInfo } from "./targeting";
 import { TEST_TASKS, runTasks } from "./targeting-tasks";
 import type { ServerWebSocket } from "bun";
-import { VERSION, extensionVersionNote } from "./version";
+import { MIN_EXT_VERSION, VERSION, extensionVersionNote } from "./version";
 import { ACTIVITY_LIMIT, toItem } from "./activity";
 /** The Browsteer folder (the git checkout), where `bun run update` runs. */
 const BRIDGE_DIR = fileURLToPath(new URL("..", import.meta.url)).replace(/[\/]$/, "");
@@ -55,6 +55,13 @@ const controllers = new Set<Controller>();
 let TOKEN = "";
 const pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; sock: Sock }>();
 let seq = 0;
+// In-flight control ops and cancellation requests (cleaned up when each op finishes).
+const activeControlIds = new Set<string>();
+const cancelledIds = new Set<string>();
+type OpContext = {
+  progress?: (done: number, total: number, message: string) => void;
+  isCancelled?: () => boolean;
+};
 // alert()/confirm()/prompt() text the content script answered or saw; appended to the next reply.
 const dialogNotes: string[] = [];
 
@@ -223,7 +230,7 @@ function siteLockOn(ctl: Controller): boolean {
   return !(ctl.activeKey && browsers.get(ctl.activeKey)?.data.yolo);
 }
 const yoloOn = (ctl: Controller) => !!(ctl.activeKey && browsers.get(ctl.activeKey)?.data.yolo);
-const ACTION_RESULT = new Set(["click", "press", "fill", "select", "type", "pulse", "navigate", "dialogs", "pick"]);
+const ACTION_RESULT = new Set(["click", "press", "fill", "select", "type", "pulse", "navigate", "dialogs", "pick", "batch"]);
 function siteCheck(ctl: Controller, op: string, url: string | undefined): string | null {
   const site = siteOf(url);
   if (!site || !siteLockOn(ctl)) { if (site) ctl.site = site; return null; }
@@ -318,26 +325,26 @@ const fail = (text: string): Res => ({ text, isError: true });
 const queues = new WeakMap<Controller, Promise<unknown>>();
 /** Every row this op logs carries the session and the browser active when the row is written. */
 const whoFor = (ctl: Controller) => () => ({ session: ctl.session, key: ctl.activeKey, browser: ctl.activeKey ? browsers.get(ctl.activeKey)?.data.browserName ?? null : null, url: ctl.lastUrl });
-function execOp(ctl: Controller, op: string, p: any): Promise<Res> {
-  return actionContext.run(whoFor(ctl), () => execQueued(ctl, op, p));
+function execOp(ctl: Controller, op: string, p: any, ctx?: OpContext): Promise<Res> {
+  return actionContext.run(whoFor(ctl), () => execQueued(ctl, op, p, ctx));
 }
-async function execQueued(ctl: Controller, op: string, p: any): Promise<Res> {
-  if (ctl.paired.size < 2 && !p?.browser && op !== "compare") return execRouted(ctl, op, p);
+async function execQueued(ctl: Controller, op: string, p: any, ctx?: OpContext): Promise<Res> {
+  if (ctl.paired.size < 2 && !p?.browser && op !== "compare") return execRouted(ctl, op, p, ctx);
   const prev = queues.get(ctl) ?? Promise.resolve();
-  const run = prev.then(() => execRouted(ctl, op, p), () => execRouted(ctl, op, p));
+  const run = prev.then(() => execRouted(ctl, op, p, ctx), () => execRouted(ctl, op, p, ctx));
   queues.set(ctl, run.catch(() => {}));
   return run;
 }
 
-async function execRouted(ctl: Controller, op: string, p: any): Promise<Res> {
-  if (op === "compare") return compare(ctl, p ?? {});
-  if (op === "pair" || p?.browser == null || p.browser === "") return execOne(ctl, op, p);
+async function execRouted(ctl: Controller, op: string, p: any, ctx?: OpContext): Promise<Res> {
+  if (op === "compare") return compare(ctl, p ?? {}, ctx);
+  if (op === "pair" || p?.browser == null || p.browser === "") return execOne(ctl, op, p, ctx);
   let key: string;
   try { key = resolveBrowser(ctl, String(p.browser)); } catch (e: any) { return fail(e.message); }
   const back = ctl.activeKey;
   switchTo(ctl, key);
   try {
-    const r = await execOne(ctl, op, p);
+    const r = await execOne(ctl, op, p, ctx);
     return { ...r, text: `[${browserLabel(ctl, key)}]\n${r.text}` };
   } finally { if (back && back !== key) switchTo(ctl, back); }
 }
@@ -375,10 +382,10 @@ async function capturePage(ctl: Controller, check: string): Promise<PageState> {
   return { url: f.url, title: typeof f.title === "string" ? f.title : null, form: String(f.text ?? ""), page };
 }
 
-async function compareOne(ctl: Controller, key: string, steps: any[], check: string, cont: boolean): Promise<CompareRow> {
+async function compareOne(ctl: Controller, key: string, steps: any[], check: string, cont: boolean, ctx?: OpContext): Promise<CompareRow> {
   let summary = "no steps";
   if (steps.length) {
-    const r = await execOne(ctl, "do", { steps, continue: cont, finalSnapshot: false });
+    const r = await execOne(ctl, "do", { steps, continue: cont, finalSnapshot: false }, ctx?.isCancelled ? { isCancelled: ctx.isCancelled } : undefined);
     const lines = r.text.split("\n");
     summary = lines[0];
     if (r.isError) {
@@ -437,11 +444,11 @@ function diffLines(cols: Col[]): string[] {
 const capped = (lines: string[], unit: string) => lines.length > MAX_DIFF_LINES
   ? [...lines.slice(0, MAX_DIFF_LINES), `  … ${lines.length - MAX_DIFF_LINES} more ${unit}`] : lines;
 
-async function compare(ctl: Controller, p: any): Promise<Res> {
+async function compare(ctl: Controller, p: any, ctx?: OpContext): Promise<Res> {
   const check = String(p.check ?? "form");
   if (!COMPARE_CHECKS.has(check)) return fail(`compare: check must be "form", "text" or "snapshot".`);
   const steps: any[] = Array.isArray(p.steps) ? p.steps : [];
-  if (steps.length > 20) return fail("compare: at most 20 steps.");
+  if (steps.length > 50) return fail("compare: at most 50 steps.");
   let keys: string[];
   try {
     if (Array.isArray(p.browsers) && p.browsers.length) {
@@ -464,7 +471,11 @@ async function compare(ctl: Controller, p: any): Promise<Res> {
   const back = ctl.activeKey;
   const rows: CompareRow[] = [];
   try {
-    for (const key of keys) { switchTo(ctl, key); rows.push(await compareOne(ctl, key, steps, check, p.continue === true)); }
+    for (const key of keys) {
+      if (ctx?.isCancelled?.()) return fail("Cancelled.");
+      switchTo(ctl, key);
+      rows.push(await compareOne(ctl, key, steps, check, p.continue === true, ctx));
+    }
   } finally { if (back) switchTo(ctl, back); }
 
   // Short labels: the browser's name, or its key (or index for keyless YOLO) when two share a name.
@@ -513,7 +524,138 @@ function elDetail(r: any): { el: { role: string; name: string } } | undefined {
   return { el: { role: el.role.slice(0, 20), name: el.name.slice(0, 80) } };
 }
 
-async function execOne(ctl: Controller, op: string, p: any): Promise<Res> {
+/** Inline snapshot helper for navigate / tab open / wait_for. */
+async function inlineSnapshot(ctl: Controller, mode: unknown): Promise<string> {
+  if (mode !== "interactive" && mode !== "full") return "";
+  try {
+    const sn = await callExtension(ctl, "snapshot", {
+      interactiveOnly: mode === "interactive",
+      filters: listFilters(),
+      chrome: true,
+      collapse: true,
+      dedup: true,
+    });
+    if (sn?.url) ctl.lastUrl = sn.url;
+    return `\n\nSnapshot (${mode}, ${sn.count} refs):\n${sn.tree}`;
+  } catch (e: any) {
+    return `\n⚠ Snapshot failed: ${e?.message ?? e}`;
+  }
+}
+
+/** Extract a value from fetched text via `json:<dot.or.bracket.path>`, `regex:<pattern>`, or raw regex. */
+function applyExtract(text: string, extract?: string): string | null {
+  if (!extract || typeof extract !== "string") return null;
+  if (extract.startsWith("json:")) {
+    let parsed: any;
+    try { parsed = JSON.parse(text); } catch (e: any) { return `(invalid JSON: ${e?.message ?? e})`; }
+    const rawPath = extract.slice(5).trim();
+    if (!rawPath) return typeof parsed === "object" && parsed !== null ? JSON.stringify(parsed) : String(parsed);
+    const segs: string[] = [];
+    const re = /\[["']?([^\]"']+)["']?\]|([^.[\]]+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(rawPath)) !== null) segs.push(m[1] ?? m[2]);
+    let cur: any = parsed;
+    for (const seg of segs) {
+      if (cur == null || typeof cur !== "object") { cur = undefined; break; }
+      cur = cur[seg];
+    }
+    if (cur === undefined) return "(not found)";
+    return typeof cur === "object" && cur !== null ? JSON.stringify(cur) : String(cur);
+  }
+  const pat = extract.startsWith("regex:") ? extract.slice(6) : extract;
+  let re: RegExp;
+  try { re = new RegExp(pat, "m"); } catch (e: any) { return `(invalid regex: ${e?.message ?? e})`; }
+  const m = re.exec(text);
+  return m ? (m[1] ?? m[0]) : "(no match)";
+}
+
+function extFromContentType(ct?: string): string {
+  const s = (ct ?? "").toLowerCase();
+  if (s.includes("json")) return ".json";
+  if (s.includes("html")) return ".html";
+  if (s.includes("xml")) return ".xml";
+  if (s.includes("csv")) return ".csv";
+  if (s.includes("pdf")) return ".pdf";
+  if (s.includes("javascript")) return ".js";
+  if (s.includes("text/")) return ".txt";
+  return ".bin";
+}
+
+function slugFilename(idx: number, rawUrl: string): { name: string; needsExt: boolean } {
+  const num = String(idx + 1).padStart(3, "0");
+  let slug = "item";
+  let ext = "";
+  try {
+    const u = new URL(rawUrl);
+    const last = u.pathname.split("/").filter(Boolean).pop() ?? u.hostname;
+    const dot = last.lastIndexOf(".");
+    if (dot > 0 && dot < last.length - 1 && /^[a-z0-9]{1,8}$/i.test(last.slice(dot + 1))) {
+      ext = last.slice(dot).toLowerCase();
+      slug = last.slice(0, dot);
+    } else {
+      slug = last || u.hostname;
+    }
+  } catch {}
+  slug = slug.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "item";
+  return { name: `${num}-${slug}${ext}`, needsExt: !ext };
+}
+
+type BatchEntry = {
+  step: {
+    op: "fill" | "type" | "select" | "click" | "press" | "read";
+    ref?: number;
+    x?: number;
+    y?: number;
+    value?: string;
+    key?: string;
+    commit?: boolean;
+    confirm?: boolean;
+  };
+  label: string;
+};
+
+/** Convert a pure-DOM `do` step into content-script `batch` step(s), or null if non-batchable. */
+function toBatchSteps(st: any): BatchEntry[] | null {
+  if (!st || typeof st !== "object") return null;
+  if (typeof st.find === "string") return null;
+  if (st.fillForm && typeof st.fillForm === "object" && !Array.isArray(st.fillForm)) {
+    const entries = Object.entries(st.fillForm);
+    if (!entries.length) return null;
+    const out: BatchEntry[] = [];
+    for (const [k, v] of entries) {
+      const ref = Number(k);
+      if (!Number.isInteger(ref)) return null;
+      const val = String(v);
+      out.push(st.type
+        ? { step: { op: "type", ref, value: val, commit: st.commit }, label: `type [${ref}] ← ${redact(val)}` }
+        : { step: { op: "fill", ref, value: val }, label: `fill [${ref}] ← ${redact(val)}` });
+    }
+    return out;
+  }
+  if (typeof st.ref === "number" && typeof st.fill === "string") {
+    return [st.type
+      ? { step: { op: "type", ref: st.ref, value: st.fill, commit: st.commit }, label: `type [${st.ref}] ← ${redact(st.fill)}` }
+      : { step: { op: "fill", ref: st.ref, value: st.fill }, label: `fill [${st.ref}] ← ${redact(st.fill)}` }];
+  }
+  if (typeof st.ref === "number" && typeof st.select === "string") {
+    return [{ step: { op: "select", ref: st.ref, value: st.select }, label: `select [${st.ref}] ← ${JSON.stringify(st.select)}` }];
+  }
+  if (typeof st.read === "number") {
+    return [{ step: { op: "read", ref: st.read }, label: `read [${st.read}]` }];
+  }
+  if (typeof st.press === "string" && st.settle === 0) {
+    return [{ step: { op: "press", key: st.press, ref: typeof st.ref === "number" ? st.ref : undefined, confirm: st.confirm === true }, label: `press ${st.press}${typeof st.ref === "number" ? ` [${st.ref}]` : ""}` }];
+  }
+  if (st.settle === 0 && typeof st.click === "number") {
+    return [{ step: { op: "click", ref: st.click, confirm: st.confirm === true }, label: `click [${st.click}]` }];
+  }
+  if (st.settle === 0 && st.click && typeof st.click === "object" && typeof st.click.x === "number" && typeof st.click.y === "number") {
+    return [{ step: { op: "click", x: st.click.x, y: st.click.y, confirm: st.confirm === true }, label: `click (${st.click.x}, ${st.click.y})` }];
+  }
+  return null;
+}
+
+async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Promise<Res> {
   // Read the previous op's intent before overwriting it — drift is only
   // suspicious when the op *before* this one couldn't have caused it.
   const prevMayNavigate = ctl.lastOpMayNavigate;
@@ -684,7 +826,41 @@ async function execOne(ctl: Controller, op: string, p: any): Promise<Res> {
         logAction({ tab_url: p.url, tool: "navigate", ok: false, error: "site lock" });
         return fail(lockMessage(ctl.site, siteOf(p.url) ?? String(p.url)).replace("and this tab is on", "and that address is on"));
       }
-      try { const r = await callExtension(ctl, "navigate", { url: p.url }); ctl.lastUrl = p.url; logAction({ tab_url: p.url, tool: "navigate", ok: true }); return ok(`Navigated to ${p.url}. Re-snapshot to see the page.${maybeAutoPin(ctl, r?.tabId)}`); } catch (e: any) { logAction({ tool: "navigate", ok: false, error: e.message }); return fail(e.message); }
+      try {
+        const navTimeout = p.timeoutMs != null ? Math.min(Math.max(Number(p.timeoutMs) || 8_000, 100), 30_000) + 5_000 : CALL_TIMEOUT_MS;
+        const r = await callExtension(ctl, "navigate", { url: p.url, wait: p.wait !== false, timeoutMs: p.timeoutMs }, Math.max(CALL_TIMEOUT_MS, navTimeout));
+        ctl.lastUrl = p.url;
+        logAction({ tab_url: p.url, tool: "navigate", ok: true });
+        const pin = maybeAutoPin(ctl, r?.tabId);
+        if (p.snapshot === "interactive" || p.snapshot === "full") {
+          const snap = await inlineSnapshot(ctl, p.snapshot);
+          return ok(`Navigated to ${p.url}.${pin}${snap}`);
+        }
+        return ok(`Navigated to ${p.url}. Re-snapshot to see the page.${pin}`);
+      } catch (e: any) { logAction({ tool: "navigate", ok: false, error: e.message }); return fail(e.message); }
+    case "wait_for": try {
+      const hasCond = Boolean(
+        (typeof p.text === "string" && p.text.length > 0) ||
+        (typeof p.textGone === "string" && p.textGone.length > 0) ||
+        (typeof p.selector === "string" && p.selector.length > 0) ||
+        (typeof p.selectorGone === "string" && p.selectorGone.length > 0) ||
+        (p.enabled != null && p.enabled !== "") ||
+        (typeof p.urlIncludes === "string" && p.urlIncludes.length > 0) ||
+        (typeof p.networkIdleMs === "number" && p.networkIdleMs > 0),
+      );
+      if (!hasCond) return fail("wait_for: pass at least one condition (text, textGone, selector, selectorGone, enabled, urlIncludes, or networkIdleMs).");
+      const rawTimeout = Number(p.timeoutMs ?? 10_000);
+      const timeoutMs = Math.min(Math.max(Number.isFinite(rawTimeout) ? rawTimeout : 10_000, 100), 30_000);
+      const r = await callExtension(ctl, "waitFor", {
+        text: p.text, textGone: p.textGone, selector: p.selector, selectorGone: p.selectorGone,
+        enabled: p.enabled, urlIncludes: p.urlIncludes, networkIdleMs: p.networkIdleMs, timeoutMs,
+      }, timeoutMs + 5_000);
+      const pin = maybeAutoPin(ctl, r?.tabId);
+      const urlNote = noteUrl(ctl, r?.url);
+      logAction({ tab_url: r?.url ?? ctl.lastUrl, tool: "wait_for", ok: true });
+      const snap = await inlineSnapshot(ctl, p.snapshot);
+      return ok(`Matched in ${r.waitedMs ?? 0} ms (${r.url ?? ctl.lastUrl ?? ""}).${pin}${urlNote}${snap}`);
+    } catch (e: any) { logAction({ tool: "wait_for", ok: false, error: e.message }); return fail(e.message); }
     case "html": try {
       const r = await callExtension(ctl, "html", { ref: p.ref, clean: p.clean ?? true, up: p.up ?? 0, offset: p.offset ?? 0, maxBytes: p.maxBytes ?? 50_000 });
       const refuse = driftRefusal(ctl, "html", r?.url, prevMayNavigate);
@@ -700,10 +876,15 @@ async function execOne(ctl: Controller, op: string, p: any): Promise<Res> {
       // Open, close or switch tabs. The extension refuses all three unless the person turned on YOLO mode.
       const action = String(p.action ?? "");
       if (action === "open") {
-        const r = await callExtension(ctl, "openTab", { url: p.url ?? "about:blank", background: p.background === true });
+        const openTimeout = p.timeoutMs != null ? Math.min(Math.max(Number(p.timeoutMs) || 8_000, 100), 30_000) + 5_000 : CALL_TIMEOUT_MS;
+        const r = await callExtension(ctl, "openTab", { url: p.url ?? "about:blank", background: p.background === true, wait: p.wait !== false, timeoutMs: p.timeoutMs }, Math.max(CALL_TIMEOUT_MS, openTimeout));
         // Later calls act in the new tab: that is almost always why it was opened.
         ctl.pinnedTabId = r.tabId; ctl.autoPinned = false; ctl.noAutoPin = false; ctl.lastUrl = null;
         logAction({ tab_url: p.url ?? null, tool: "tab", value: "open", ok: true });
+        if (p.snapshot === "interactive" || p.snapshot === "full") {
+          const snap = await inlineSnapshot(ctl, p.snapshot);
+          return ok(`Opened tab ${r.tabId}${p.url ? ` at ${p.url}` : ""}${p.background ? " in the background" : ""} and pinned to it.${snap}`);
+        }
         return ok(`Opened tab ${r.tabId}${p.url ? ` at ${p.url}` : ""}${p.background ? " in the background" : ""} and pinned to it. Snapshot once it has loaded.`);
       }
       if (action === "close" || action === "focus") {
@@ -744,9 +925,91 @@ async function execOne(ctl: Controller, op: string, p: any): Promise<Res> {
       return ok(`${r.requests.length} of ${r.total} requests (oldest first):\n${lines.join("\n")}`);
     } catch (e: any) { return fail(e.message); }
     case "fetch": try {
-      const method = (p.method ?? "GET").toUpperCase();
       const cfg = { ...loadConfig() };
       if (yoloOn(ctl)) cfg.fetchAnySite = true; // YOLO: any site, redirects followed
+      if (Array.isArray(p.urls)) {
+        if (p.urls.length < 1 || p.urls.length > 100) return fail("fetch: urls must contain 1–100 items.");
+        const normalized: { url: string; method: string; headers: Record<string, string>; body?: string; savePath: string | null; needsExt: boolean }[] = [];
+        for (let i = 0; i < p.urls.length; i++) {
+          const entry = typeof p.urls[i] === "string" ? { url: p.urls[i] } : (p.urls[i] ?? {});
+          const url = typeof entry.url === "string" ? entry.url : "";
+          if (!url) return fail(`fetch: urls[${i}] is missing a valid url.`);
+          const method = String(entry.method ?? p.method ?? "GET").toUpperCase();
+          if (!cfg.fetchWrite && method !== "GET" && method !== "HEAD")
+            return fail(`browser_fetch only reads (GET/HEAD); ${method} is refused. To change something on a site, use the page's own controls. ("fetchWrite": true in ~/.browsteer/config.json lifts this.)`);
+          if (!cfg.fetchAnySite) {
+            if (!ctl.site) return fail("browser_fetch needs to know which site this session is on. Take a browser_snapshot of the page first.");
+            if (siteOf(url) !== ctl.site) return fail(`browser_fetch is limited to ${ctl.site} in this session; ${siteOf(url) ?? url} is refused. ("fetchAnySite": true in ~/.browsteer/config.json lifts this.)`);
+          }
+          let savePath: string | null = null;
+          let needsExt = false;
+          if (entry.saveTo) {
+            const sp = resolveSavePath(String(entry.saveTo), cfg.downloadDir);
+            if ("error" in sp) return fail(sp.error);
+            savePath = sp.path;
+          } else if (p.saveDir) {
+            const slug = slugFilename(i, url);
+            const sp = resolveSavePath(join(String(p.saveDir), slug.name), cfg.downloadDir);
+            if ("error" in sp) return fail(sp.error);
+            savePath = sp.path;
+            needsExt = slug.needsExt;
+          }
+          const headers = { ...(p.headers ?? {}), ...(entry.headers ?? {}) };
+          normalized.push({ url, method, headers, body: entry.body ?? p.body, savePath, needsExt });
+        }
+        const t0 = performance.now();
+        const r = await callExtension(ctl, "fetchBatch", {
+          items: normalized.map((it) => ({ url: it.url, headers: it.headers, method: it.method, body: it.body })),
+          concurrency: p.concurrency ?? 6,
+          followRedirects: cfg.fetchAnySite,
+        }, 120_000);
+        const results: any[] = Array.isArray(r?.results) ? r.results : [];
+        let okCount = 0;
+        const lines: string[] = [];
+        for (let i = 0; i < normalized.length; i++) {
+          const item = normalized[i];
+          const res = results[i] ?? { ok: false, error: "no result returned" };
+          if (!res.ok) {
+            lines.push(`${i + 1}. ✗ ${item.url} — ${res.error ?? "failed"}`);
+            continue;
+          }
+          if (!cfg.fetchAnySite && res.finalUrl && siteOf(res.finalUrl) !== ctl.site) {
+            lines.push(`${i + 1}. ✗ ${item.url} — ended on ${siteOf(res.finalUrl) ?? res.finalUrl}, outside ${ctl.site}; content discarded`);
+            continue;
+          }
+          const buf = Buffer.from(res.bodyBase64 ?? "", "base64");
+          const isText = /^(text\/|application\/(json|xml|javascript|x-www-form-urlencoded)|.*\+(json|xml))/i.test(res.contentType ?? "");
+          const statusOk = typeof res.status === "number" && res.status < 400;
+          if (statusOk) okCount++;
+          let savedNote = "";
+          if (item.savePath) {
+            const finalPath = item.needsExt ? item.savePath + extFromContentType(res.contentType) : item.savePath;
+            mkdirSync(dirname(finalPath), { recursive: true });
+            await Bun.write(finalPath, buf);
+            savedNote = ` → ${finalPath}`;
+          }
+          let detail = "";
+          if (p.extract && isText) {
+            const ex = applyExtract(buf.toString("utf8"), String(p.extract));
+            if (ex != null) {
+              const cap = Math.min(p.maxBytes ?? 500, 10_000);
+              detail = ` | ${ex.length > cap ? `${ex.slice(0, cap)}…` : ex}`;
+            }
+          } else if (!item.savePath && isText) {
+            const cap = Math.min(p.maxBytes ?? 200, 2000);
+            const snippet = buf.subarray(0, cap).toString("utf8").replace(/\s+/g, " ").trim();
+            if (snippet) detail = ` | ${snippet}${buf.length > cap ? "…" : ""}`;
+          } else if (!item.savePath && !isText) {
+            detail = " | (binary — pass saveDir/saveTo)";
+          }
+          lines.push(`${i + 1}. ${statusOk ? "✓" : "✗"} HTTP ${res.status} (${buf.length} B) ${item.url}${savedNote}${detail}`);
+        }
+        const ms = Math.round(performance.now() - t0);
+        logAction({ tab_url: normalized[0]?.url, tool: "fetch", value: `batch:${normalized.length}`, ok: okCount === normalized.length, element_count: normalized.length, detail: { count: normalized.length, okCount, ms } });
+        return (okCount > 0 ? ok : fail)(`Fetched ${okCount}/${normalized.length} URLs in ${ms} ms\n${lines.join("\n")}`);
+      }
+      if (!p.url) return fail("fetch: pass url or urls.");
+      const method = (p.method ?? "GET").toUpperCase();
       if (!cfg.fetchWrite && method !== "GET" && method !== "HEAD")
         return fail(`browser_fetch only reads (GET/HEAD); ${method} is refused. To change something on a site, use the page's own controls. ("fetchWrite": true in ~/.browsteer/config.json lifts this.)`);
       if (!cfg.fetchAnySite) {
@@ -770,12 +1033,20 @@ async function execOne(ctl: Controller, op: string, p: any): Promise<Res> {
         mkdirSync(dirname(path), { recursive: true });
         await Bun.write(path, buf);
         logAction({ tab_url: p.url, tool: "fetch", value: path, ok: r.status < 400 });
-        const preview = isText ? `\n--- first ${Math.min(buf.length, p.preview ?? 600)} bytes ---\n${buf.subarray(0, p.preview ?? 600).toString("utf8")}` : "";
+        const extracted = p.extract && isText ? applyExtract(buf.toString("utf8"), String(p.extract)) : null;
+        const preview = extracted != null
+          ? `\nextract: ${extracted}`
+          : isText ? `\n--- first ${Math.min(buf.length, p.preview ?? 600)} bytes ---\n${buf.subarray(0, p.preview ?? 600).toString("utf8")}` : "";
         return (r.status < 400 ? ok : fail)(`${head}\nsaved → ${path}${preview}`);
       }
       logAction({ tab_url: p.url, tool: "fetch", ok: r.status < 400 });
       if (!isText) return fail(`${head}\nBinary body — call again with saveTo:"<path>" to write it to disk (then Read the file).`);
       const max = p.maxBytes ?? 50_000;
+      if (p.extract) {
+        const extracted = applyExtract(buf.toString("utf8"), String(p.extract)) ?? "";
+        const out = extracted.length > max ? `${extracted.slice(0, max)}\n⚠ TRUNCATED at ${max} of ${extracted.length} chars.` : extracted;
+        return (r.status < 400 ? ok : fail)(`${head}\n${out}`);
+      }
       const text = buf.subarray(0, max).toString("utf8");
       const trunc = buf.length > max ? `\n⚠ TRUNCATED at ${max} of ${buf.length} bytes — pass saveTo to get the whole body on disk.` : "";
       return (r.status < 400 ? ok : fail)(`${head}${trunc}\n${text}`);
@@ -903,44 +1174,189 @@ async function execOne(ctl: Controller, op: string, p: any): Promise<Res> {
         return ok(`${header}\nClicked [${top.ref}] ${top.role} ${JSON.stringify(top.name)} (${pct(top.p)}${asked ? `, guard ${pct(g)}` : ""}).${fmtSettle(c)}${deadClickHint(c)}${noteUrl(ctl, c?.url)}\nRunner-ups: ${r.ranked.slice(1, 3).map((x) => `[${x.ref}] ${JSON.stringify(x.name)} ${pct(x.p)}`).join(", ") || "none"}. browser_find again for the next step.`);
       } catch (e: any) { logAction({ tool: "find", value: targets.join(" | "), ok: false, error: e.message, detail: { ms } }); return fail(e.message); }
     }
-    // ── Scripted sequence: several find/fill/press/navigate/pursue steps in ONE
-    // tool call. Each step is an ordinary op; the summary is one line per step.
-    // Stops at the first failed or refused step unless `continue` is set; refs are
-    // never part of a script (they die on every navigation), steps name targets.
+    // ── Scripted sequence: ref-based/Jev-free and semantic steps in ONE tool call.
+    // Pure-DOM consecutive steps (and fillForm) coalesce into a single content-script
+    // `batch` message. Stops at the first failed or refused step unless `continue` is set.
     case "do": {
       const steps: any[] = Array.isArray(p.steps) ? p.steps : [];
-      if (!steps.length || steps.length > 20) return fail("do: pass `steps` (1–20), e.g. [{find:'the email field', fill:'a@b.c'}, {find:'sign in', click:true}, {pursue:'the invoices page'}].");
+      if (!steps.length || steps.length > 50) return fail("do: pass `steps` (1–50), e.g. [{fillForm:{'1':'a@b.c','2':'pw'}}, {click:3}, {waitFor:{text:'Welcome'}}].");
+      const sanitizeStep = (x: any) => {
+        if (!x || typeof x !== "object") return x;
+        let out = x;
+        if (typeof out.fill === "string") out = { ...out, fill: redact(out.fill) };
+        if (out.fillForm && typeof out.fillForm === "object" && !Array.isArray(out.fillForm)) {
+          out = { ...out, fillForm: Object.fromEntries(Object.entries(out.fillForm).map(([k, v]) => [k, redact(String(v))])) };
+        }
+        return out;
+      };
+      const stepTag = (x: any) =>
+        x?.find ?? (x?.fillForm ? "fillForm" : null) ?? (x?.fill != null ? "fill" : null) ?? (x?.select != null ? "select" : null) ??
+        (x?.click != null ? "click" : null) ?? x?.press ?? (x?.read != null ? "read" : null) ?? (x?.form != null ? "form" : null) ??
+        (x?.upload ? "upload" : null) ?? (x?.waitFor ? "waitFor" : null) ?? x?.navigate ?? x?.pursue ?? "wait";
       const lines: string[] = [];
       const t0 = performance.now();
-      let lastUrl = ctl.lastUrl ?? "?"; let stoppedAt: number | null = null;
+      let lastUrl = ctl.lastUrl ?? "?"; let stoppedAt: number | null = null; let cancelled = false;
       for (let i = 0; i < steps.length; i++) {
+        if (ctx?.isCancelled?.()) { cancelled = true; break; }
         const st = steps[i];
+        if (st?.fillForm !== undefined) {
+          if (!st.fillForm || typeof st.fillForm !== "object" || Array.isArray(st.fillForm) || !Object.keys(st.fillForm).length) {
+            return fail(`do: step ${i + 1} fillForm must be a non-empty object mapping ref numbers to values.`);
+          }
+          for (const k of Object.keys(st.fillForm)) {
+            if (!Number.isInteger(Number(k))) return fail(`do: step ${i + 1} fillForm key ${JSON.stringify(k)} is not an integer ref.`);
+          }
+          if (Object.keys(st.fillForm).length > 50) return fail(`do: step ${i + 1} fillForm exceeds max 50 fields.`);
+        }
+        // Coalesce fillForm or 2+ consecutive pure-DOM steps into one content-script `batch` call.
+        const b0 = toBatchSteps(st);
+        if (b0 !== null) {
+          const runEntries: BatchEntry[] = [...b0];
+          const runSpans: { stepIdx: number; start: number; count: number; isFillForm: boolean; labels: string[] }[] = [
+            { stepIdx: i, start: 0, count: b0.length, isFillForm: Boolean(st.fillForm), labels: b0.map((e) => e.label) },
+          ];
+          let end = i + 1;
+          while (end < steps.length) {
+            const bn = toBatchSteps(steps[end]);
+            if (bn === null || runEntries.length + bn.length > 50) break;
+            runSpans.push({ stepIdx: end, start: runEntries.length, count: bn.length, isFillForm: Boolean(steps[end].fillForm), labels: bn.map((e) => e.label) });
+            runEntries.push(...bn);
+            end++;
+          }
+          if (end - i >= 2 || Boolean(st.fillForm)) {
+            const batchLabel = runSpans.length === 1 ? `fillForm (${runEntries.length} fields)` : `batch ${runSpans.length} steps`;
+            ctx?.progress?.(i + 1, steps.length, batchLabel);
+            const ts = performance.now();
+            if (runEntries.some((e) => e.step.op !== "read")) ctl.lastOpMayNavigate = true;
+            let r: any;
+            try {
+              r = await callExtension(ctl, "batch", { steps: runEntries.map((e) => e.step) });
+            } catch (e: any) {
+              const ms = Math.round(performance.now() - ts);
+              const errMsg = String(e?.message ?? e);
+              lines.push(`${i + 1}. ${batchLabel} — ${errMsg} (${ms} ms)`);
+              if (!p.continue) {
+                stoppedAt = i + 1;
+                lines.push(`   ↳ stopped here; full reply:\n${errMsg.split("\n").map((l) => "     " + l).join("\n")}`);
+                break;
+              }
+              i = end - 1;
+              continue;
+            }
+            const ms = Math.round(performance.now() - ts);
+            if (r?.url) { lastUrl = r.url; noteUrl(ctl, r.url); }
+            const results: any[] = Array.isArray(r?.results) ? r.results : [];
+            let nextI = end - 1;
+            for (const span of runSpans) {
+              const subRes = results.slice(span.start, span.start + span.count);
+              if (!subRes.length) break;
+              const errRes = subRes.find((x) => !x?.ok);
+              if (span.isFillForm) {
+                const okSummaries = subRes.filter((x) => x?.ok).map((x) => x.summary ?? x.op);
+                if (errRes) {
+                  const errMsg = String(errRes.error ?? "batch step failed");
+                  lines.push(`${span.stepIdx + 1}. fillForm (${span.count} fields) — ${errMsg} (${ms} ms)`);
+                  if (!p.continue) {
+                    stoppedAt = span.stepIdx + 1;
+                    lines.push(`   ↳ stopped here; full reply:\n     ${errMsg}`);
+                  } else {
+                    nextI = span.stepIdx;
+                  }
+                  break;
+                }
+                lines.push(`${span.stepIdx + 1}. fillForm (${span.count} fields) — ${okSummaries.join(", ")} (${ms} ms)`);
+              } else {
+                const x = subRes[0];
+                if (!x?.ok) {
+                  const errMsg = String(x?.error ?? "batch step failed");
+                  lines.push(`${span.stepIdx + 1}. ${span.labels[0]} — ${errMsg} (${ms} ms)`);
+                  if (!p.continue) {
+                    stoppedAt = span.stepIdx + 1;
+                    lines.push(`   ↳ stopped here; full reply:\n     ${errMsg}`);
+                  } else {
+                    nextI = span.stepIdx;
+                  }
+                  break;
+                }
+                const detail = x.op === "read" ? JSON.stringify(x.value ?? "") : (x.summary ?? "ok");
+                lines.push(`${span.stepIdx + 1}. ${span.labels[0]} — ${detail} (${ms} ms)`);
+              }
+              ctx?.progress?.(span.stepIdx + 1, steps.length, span.isFillForm ? `fillForm (${span.count} fields)` : span.labels[0]);
+            }
+            if (stoppedAt != null) break;
+            i = nextI;
+            continue;
+          }
+        }
         let op: string, params: any, label: string;
-        if (typeof st.find === "string") {
+        if (typeof st?.find === "string") {
           op = "find"; label = `find ${JSON.stringify(st.find)}`;
           params = { target: st.find, act: typeof st.fill === "string" ? "fill" : st.click ? "click" : "none", value: st.fill, fresh: st.fresh };
           if (params.act === "none") params.act = "click"; // in a script a bare find means "click it"
           label += params.act === "fill" ? ` ← ${redact(st.fill)}` : " → click";
-        } else if (typeof st.press === "string") { op = "press"; params = { key: st.press }; label = `press ${st.press}`; }
-        else if (typeof st.navigate === "string") { op = "navigate"; params = { url: st.navigate }; label = `navigate ${st.navigate}`; }
-        else if (typeof st.pursue === "string") { op = "pursue"; params = { goal: st.pursue, maxSteps: st.maxSteps }; label = `pursue ${JSON.stringify(st.pursue)}`; }
-        else if (typeof st.wait === "number") { await Bun.sleep(Math.min(st.wait, 5000)); lines.push(`${i + 1}. wait ${st.wait} ms`); continue; }
-        else return fail(`do: step ${i + 1} has no verb (find/press/navigate/pursue/wait): ${JSON.stringify(st)}`);
+        } else if (typeof st?.ref === "number" && typeof st?.fill === "string") {
+          op = "fill"; params = { ref: st.ref, value: st.fill, type: st.type, commit: st.commit };
+          label = `${st.type ? "type" : "fill"} [${st.ref}] ← ${redact(st.fill)}`;
+        } else if (typeof st?.ref === "number" && typeof st?.select === "string") {
+          op = "select"; params = { ref: st.ref, value: st.select };
+          label = `select [${st.ref}] ← ${JSON.stringify(st.select)}`;
+        } else if (typeof st?.click === "number") {
+          op = "click"; params = { ref: st.click, confirm: st.confirm, settle: st.settle };
+          label = `click [${st.click}]`;
+        } else if (st?.click && typeof st.click === "object" && typeof st.click.x === "number" && typeof st.click.y === "number") {
+          op = "click"; params = { x: st.click.x, y: st.click.y, confirm: st.confirm, settle: st.settle };
+          label = `click (${st.click.x}, ${st.click.y})`;
+        } else if (typeof st?.press === "string") {
+          op = "press"; params = { key: st.press, ref: st.ref, confirm: st.confirm };
+          label = `press ${st.press}${typeof st.ref === "number" ? ` [${st.ref}]` : ""}`;
+        } else if (typeof st?.read === "number") {
+          op = "read"; params = { ref: st.read };
+          label = `read [${st.read}]`;
+        } else if (st?.form === true || typeof st?.form === "number") {
+          op = "form"; params = typeof st.form === "number" ? { ref: st.form } : {};
+          label = typeof st.form === "number" ? `form [${st.form}]` : "form";
+        } else if (st?.upload && typeof st.upload === "object") {
+          op = "upload"; params = { ref: st.upload.ref, file: st.upload.file, files: st.upload.files };
+          label = `upload [${st.upload.ref}]`;
+        } else if (st?.waitFor && typeof st.waitFor === "object") {
+          op = "wait_for"; params = st.waitFor;
+          label = "waitFor";
+        } else if (typeof st?.navigate === "string") {
+          op = "navigate"; params = { url: st.navigate, wait: typeof st.wait === "boolean" ? st.wait : undefined, timeoutMs: st.timeoutMs };
+          label = `navigate ${st.navigate}`;
+        } else if (typeof st?.pursue === "string") {
+          op = "pursue"; params = { goal: st.pursue, maxSteps: st.maxSteps };
+          label = `pursue ${JSON.stringify(st.pursue)}`;
+        } else if (typeof st?.wait === "number") {
+          ctx?.progress?.(i + 1, steps.length, `wait ${st.wait} ms`);
+          await Bun.sleep(Math.min(Math.max(st.wait, 0), 5000));
+          lines.push(`${i + 1}. wait ${st.wait} ms`);
+          continue;
+        } else {
+          return fail(`do: step ${i + 1} has no verb (find/fillForm/fill/select/click/press/read/form/upload/waitFor/navigate/pursue/wait): ${JSON.stringify(st)}`);
+        }
+        ctx?.progress?.(i + 1, steps.length, label);
         const ts = performance.now();
-        const r = await execRouted(ctl, op, params);
+        const r = await execRouted(ctl, op, params, ctx?.isCancelled ? { isCancelled: ctx.isCancelled } : undefined);
         const ms = Math.round(performance.now() - ts);
-        const first = r.text.split("\n").find((l) => /^(Clicked|Filled|Goal reached|Stuck|Stopped|Refusing|Not acting|Nothing|Navigated|Pressed|Looping|Step limit)/.test(l)) ?? r.text.split("\n")[0];
+        const first = r.text.split("\n").find((l) => /^(Clicked|Filled|Typed|Selected|Uploaded|Matched|Fields:|Goal reached|Stuck|Stopped|Refusing|Not acting|Nothing|Navigated|Pressed|Looping|Step limit)/.test(l)) ?? r.text.split("\n")[0];
         const urlLine = r.text.match(/^URL: (\S+)/m)?.[1]; if (urlLine) lastUrl = urlLine;
+        else if (ctl.lastUrl) lastUrl = ctl.lastUrl;
         const bad = r.isError || /^(Refusing|Not acting|Nothing|Stuck|Stopped|Looping|Step limit)/.test(first);
         lines.push(`${i + 1}. ${label} — ${first} (${ms} ms)`);
         if (bad && !p.continue) { stoppedAt = i + 1; lines.push(`   ↳ stopped here; full reply:\n${r.text.split("\n").map((l) => "     " + l).join("\n")}`); break; }
+      }
+      if (cancelled) {
+        const total = Math.round(performance.now() - t0);
+        logAction({ tab_url: lastUrl, tool: "do", value: steps.map(stepTag).join(" | "), ok: false, error: "cancelled", element_count: steps.length, detail: { steps: steps.map(sanitizeStep), lines, cancelled: true, ms: total } });
+        return fail(lines.length ? `Cancelled.\nURL: ${lastUrl}\n${lines.join("\n")}` : "Cancelled.");
       }
       let tail = "";
       if (p.finalSnapshot !== false && stoppedAt == null) {
         try { const sn = await callExtension(ctl, "snapshot", { interactiveOnly: true, filters: listFilters(), chrome: true, collapse: true, dedup: true }); lastUrl = sn.url; tail = `\n\nFinal page (interactive only, ${sn.count} refs):\n${sn.tree}`; } catch {}
       }
       const total = Math.round(performance.now() - t0);
-      logAction({ tab_url: lastUrl, tool: "do", value: steps.map((x) => x.find ?? x.press ?? x.navigate ?? x.pursue ?? "wait").join(" | "), ok: stoppedAt == null, element_count: steps.length, detail: { steps: steps.map((x) => (typeof x.fill === "string" ? { ...x, fill: redact(x.fill) } : x)), lines, stoppedAt, ms: total } });
+      logAction({ tab_url: lastUrl, tool: "do", value: steps.map(stepTag).join(" | "), ok: stoppedAt == null, element_count: steps.length, detail: { steps: steps.map(sanitizeStep), lines, stoppedAt, ms: total } });
       return (stoppedAt == null ? ok : fail)(`${stoppedAt == null ? `Done: ${steps.length} step${steps.length === 1 ? "" : "s"}` : `Stopped at step ${stoppedAt} of ${steps.length}`} in ${total} ms\nURL: ${lastUrl}\n${lines.join("\n")}${tail}`);
     }
     case "memos": {
@@ -978,7 +1394,15 @@ async function execOne(ctl: Controller, op: string, p: any): Promise<Res> {
         const visits = new Map<string, number>();
         const hops: string[] = [];
         for (let step = 1; step <= maxSteps; step++) {
+          if (ctx?.isCancelled?.()) {
+            logAction({ tab_url: lastClick?.url ?? ctl.lastUrl, tool: "pursue", value: goal, ok: false, error: "cancelled", element_count: trail.length, detail: { goal, trail, tokens } });
+            return fail(trail.length ? `Cancelled.\nTrail so far:\n${trail.map((t, i) => `  ${i + 1}. ${t}`).join("\n")}` : "Cancelled.");
+          }
           const snap = await jevSnapshot(ctl, true); // text needed for the `reached` verdict
+          if (ctx?.isCancelled?.()) {
+            logAction({ tab_url: snap.url, tool: "pursue", value: goal, ok: false, error: "cancelled", element_count: trail.length, detail: { goal, trail, tokens } });
+            return fail(trail.length ? `Cancelled.\nTrail so far:\n${trail.map((t, i) => `  ${i + 1}. ${t}`).join("\n")}` : "Cancelled.");
+          }
           const seen = (visits.get(snap.url) ?? 0) + 1; visits.set(snap.url, seen);
           if (seen >= 3) return done(`Looping: back on ${snap.url} for the 3rd time without reaching ${JSON.stringify(goal)}. Trail so far is below; take over with browser_find / browser_snapshot.`, snap.url, snap.tabId);
           const tj = performance.now();
@@ -998,6 +1422,11 @@ async function execOne(ctl: Controller, op: string, p: any): Promise<Res> {
           const { g, asked, refuse } = await maybeGuard(top, goal, snap.url);
           jevMs += performance.now() - tg;
           if (refuse) return done(`Refusing to click [${top.ref}] ${top.role} ${JSON.stringify(top.name)}: may be irreversible (guard ${pct(g)}). Do it explicitly with browser_click if intended.`, snap.url, snap.tabId);
+          if (ctx?.isCancelled?.()) {
+            logAction({ tab_url: snap.url, tool: "pursue", value: goal, ok: false, error: "cancelled", element_count: trail.length, detail: { goal, trail, tokens } });
+            return fail(trail.length ? `Cancelled.\nTrail so far:\n${trail.map((t, i) => `  ${i + 1}. ${t}`).join("\n")}` : "Cancelled.");
+          }
+          ctx?.progress?.(step, maxSteps, `hop ${step}/${maxSteps}: ${top.role} ${JSON.stringify(top.name)}`);
           if (!clickedOn.has(snap.url)) clickedOn.set(snap.url, new Set());
           clickedOn.get(snap.url)!.add(candKey(top));
           hops.push(`clicked ${top.role} ${JSON.stringify(top.name)} on ${snap.title || snap.url}`);
@@ -1132,7 +1561,7 @@ if (process.argv.includes("--stop")) {
             console.error(`[hub] browser registered (extension v${ws.data.extVersion ?? "?"})`);
             // The popup shows a version mismatch, and the semantic-targeting state (never the API key).
             // The folder lets the popup write an exact "update Browsteer" prompt; it is only shown to the person.
-            try { ws.send(JSON.stringify({ type: "registered", hubVersion: VERSION, dir: BRIDGE_DIR, jev: jevState() })); } catch {}
+            try { ws.send(JSON.stringify({ type: "registered", hubVersion: VERSION, minExtVersion: MIN_EXT_VERSION, dir: BRIDGE_DIR, jev: jevState() })); } catch {}
             return;
           }
           // Semantic targeting: the one hub setting the person can change from the extension's own
@@ -1195,7 +1624,27 @@ if (process.argv.includes("--stop")) {
           if (msg.type === "yolo" && ws.data.role === "extension") { ws.data.yolo = msg.on === true; if (!ws.data.yolo && ws.data.key) dropAutoPaired(ws.data.key); console.error(`[hub] YOLO mode ${ws.data.yolo ? "ON" : "off"} for a browser`); return; }
           if (msg.type === "unlock" && ws.data.role === "extension") { for (const c of controllers) if (c.paired.has(ws.data.key!)) c.site = null; return; }
           if (ws.data.role === "extension") { const pr = pending.get(msg.id); if (!pr || pr.sock !== ws) return; clearTimeout(pr.timer); pending.delete(msg.id); if (msg.ok) { if (Array.isArray(msg.result?._dialogs)) dialogNotes.push(...msg.result._dialogs); pr.resolve(msg.result); } else pr.reject(new Error(msg.error ?? "unknown extension error")); return; }
-          if (ws.data.role === "control" && typeof msg.op === "string") { execOp(ws.data.ctl!, msg.op, msg.params ?? {}).then((r) => { const text = dialogNotes.length ? `${r.text}\n⚠ Page dialog${dialogNotes.length > 1 ? "s" : ""}: ${dialogNotes.splice(0).join(" · ")}` : r.text; try { ws.send(JSON.stringify({ id: msg.id, ok: !r.isError, text })); } catch {} }); return; }
+          if (ws.data.role === "control" && msg.type === "cancel" && typeof msg.id === "string") {
+            if (activeControlIds.has(msg.id)) cancelledIds.add(msg.id);
+            return;
+          }
+          if (ws.data.role === "control" && typeof msg.op === "string") {
+            const opId = typeof msg.id === "string" ? msg.id : String(msg.id ?? "");
+            if (opId) activeControlIds.add(opId);
+            const ctx: OpContext = {
+              progress: (done, total, message) => {
+                try { ws.send(JSON.stringify({ type: "progress", id: msg.id, progress: done, total, message })); } catch {}
+              },
+              isCancelled: () => (opId ? cancelledIds.has(opId) : false),
+            };
+            execOp(ws.data.ctl!, msg.op, msg.params ?? {}, ctx).then((r) => {
+              const text = dialogNotes.length ? `${r.text}\n⚠ Page dialog${dialogNotes.length > 1 ? "s" : ""}: ${dialogNotes.splice(0).join(" · ")}` : r.text;
+              try { ws.send(JSON.stringify({ id: msg.id, ok: !r.isError, text })); } catch {}
+            }).finally(() => {
+              if (opId) { activeControlIds.delete(opId); cancelledIds.delete(opId); }
+            });
+            return;
+          }
         },
         close(ws) {
           if (ws.data.ctl) controllers.delete(ws.data.ctl);

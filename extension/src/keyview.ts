@@ -23,6 +23,8 @@ export type Status = {
   /** This extension's version and the bridge's (null until the bridge reports it; bridges before 2.0.0 never do). */
   version: string;
   hubVersion: string | null;
+  /** Oldest extension version the bridge considers compatible (null from bridges before 2.3.0). */
+  minExtVersion: string | null;
   /** The Browsteer folder on this computer (null until the bridge reports it; bridges before 2.1.0 never do). */
   bridgeDir: string | null;
   firefox: boolean;

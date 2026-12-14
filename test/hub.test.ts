@@ -1177,3 +1177,288 @@ describe("keyless YOLO mode", () => {
     } finally { c.close(); b1.close(); b2.close(); await Bun.sleep(60); }
   });
 });
+
+describe("Phase 1 fast verbs", () => {
+  const KEY_P1 = "bst-ph1a-1111-aaaa";
+  const DL_DIR = join(DB_DIR, "dl-phase1");
+  const seenOps: { op: string; params: any }[] = [];
+  const progressFrames: any[] = [];
+  const waits = new Map<string, (m: any) => void>();
+  let extSock: WebSocket;
+  let ctlSock: WebSocket;
+  let opHandler: (req: any) => any = () => ({ url: "https://a.example/", tabId: 70 });
+  let prevConfigRaw: string | null = null;
+  let reqSeq = 0;
+
+  function call(op: string, params: Record<string, unknown> = {}): Promise<{ id: string; ok: boolean; text: string }> {
+    const id = `p1-${++reqSeq}`;
+    return new Promise((resolve) => {
+      waits.set(id, resolve);
+      ctlSock.send(JSON.stringify({ id, op, params }));
+    });
+  }
+
+  beforeAll(async () => {
+    const cfgPath = join(DB_DIR, "config.json");
+    try { prevConfigRaw = readFileSync(cfgPath, "utf8"); } catch { prevConfigRaw = null; }
+    const cfg = prevConfigRaw ? JSON.parse(prevConfigRaw) : {};
+    mkdirSync(DL_DIR, { recursive: true });
+    writeFileSync(cfgPath, JSON.stringify({ ...cfg, downloadDir: DL_DIR }));
+
+    extSock = asExtension();
+    await waitOpen(extSock);
+    extSock.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      seenOps.push({ op: req.op, params: req.params });
+      const result = opHandler(req);
+      extSock.send(JSON.stringify({ id: req.id, ok: true, result }));
+    };
+    extSock.send(JSON.stringify({ type: "register", key: KEY_P1, browser: "chrome", yolo: false }));
+
+    ctlSock = new WebSocket(wsUrl());
+    await waitOpen(ctlSock);
+    ctlSock.onmessage = (ev) => {
+      const m = JSON.parse(String(ev.data));
+      if (m.type === "progress") { progressFrames.push(m); return; }
+      if (m.id && waits.has(m.id)) {
+        waits.get(m.id)!(m);
+        waits.delete(m.id);
+      }
+    };
+    ctlSock.send(JSON.stringify({ type: "hello", role: "control", token: token() }));
+    await Bun.sleep(60);
+
+    expect((await call("pair", { key: KEY_P1 })).ok).toBe(true);
+    opHandler = () => snapResult("https://a.example/home", 70);
+    expect((await call("snapshot")).ok).toBe(true);
+  });
+
+  afterAll(async () => {
+    try { ctlSock?.close(); extSock?.close(); } catch {}
+    if (prevConfigRaw !== null) {
+      try { writeFileSync(join(DB_DIR, "config.json"), prevConfigRaw); } catch {}
+    }
+    try { rmSync(DL_DIR, { recursive: true, force: true }); } catch {}
+    await Bun.sleep(60);
+  });
+
+  test("navigate passes wait: true, skips snapshot by default, and returns inline snapshot with snapshot:'interactive'", async () => {
+    opHandler = (req) => {
+      if (req.op === "navigate") return { url: req.params.url, tabId: 70 };
+      if (req.op === "snapshot") return snapResult("https://a.example/next", 70);
+      return { url: "https://a.example/", tabId: 70 };
+    };
+
+    seenOps.length = 0;
+    const plain = await call("navigate", { url: "https://a.example/plain" });
+    expect(plain.ok).toBe(true);
+    expect(plain.text).toContain("Navigated to https://a.example/plain.");
+    expect(plain.text).toContain("Re-snapshot");
+    expect(seenOps.map((o) => o.op)).toEqual(["navigate"]);
+    expect(seenOps[0].params.wait).toBe(true);
+
+    seenOps.length = 0;
+    const inline = await call("navigate", { url: "https://a.example/next", snapshot: "interactive" });
+    expect(inline.ok).toBe(true);
+    expect(inline.text).toContain("Navigated to https://a.example/next.");
+    expect(inline.text).toContain("Snapshot (interactive, 3 refs):");
+    expect(inline.text).toContain('[1] button "Go"');
+    expect(seenOps.map((o) => o.op)).toEqual(["navigate", "snapshot"]);
+    expect(seenOps[0].params.wait).toBe(true);
+    expect(seenOps[1].params.interactiveOnly).toBe(true);
+  });
+
+  test("wait_for requires a condition, forwards text/networkIdleMs, and appends inline snapshot when requested", async () => {
+    opHandler = (req) => {
+      if (req.op === "waitFor") return { url: "https://a.example/ready", tabId: 70, waitedMs: 45 };
+      if (req.op === "snapshot") return snapResult("https://a.example/ready", 70);
+      return { url: "https://a.example/ready", tabId: 70 };
+    };
+
+    seenOps.length = 0;
+    const empty = await call("wait_for", {});
+    expect(empty.ok).toBe(false);
+    expect(empty.text).toContain("at least one condition");
+    expect(seenOps.length).toBe(0);
+
+    seenOps.length = 0;
+    const matched = await call("wait_for", { text: "Order ready", networkIdleMs: 300, snapshot: "interactive" });
+    expect(matched.ok).toBe(true);
+    expect(matched.text).toContain("Matched in 45 ms");
+    expect(matched.text).toContain("Snapshot (interactive, 3 refs):");
+    expect(matched.text).toContain('[1] button "Go"');
+    expect(seenOps.map((o) => o.op)).toEqual(["waitFor", "snapshot"]);
+    expect(seenOps[0].params.text).toBe("Order ready");
+    expect(seenOps[0].params.networkIdleMs).toBe(300);
+    expect(seenOps[1].params.interactiveOnly).toBe(true);
+  });
+
+  test("batch fetch dispatches one fetchBatch op, extracts json/regex, saves into saveDir, and refuses cross-site URLs", async () => {
+    opHandler = (req) => {
+      if (req.op === "fetchBatch") {
+        const items: { url: string }[] = req.params.items;
+        return {
+          results: items.map((it) => {
+            if (it.url.includes("/json/")) {
+              const id = it.url.endsWith("/1") ? 1 : 2;
+              return {
+                ok: true, status: 200, contentType: "application/json", finalUrl: it.url,
+                bodyBase64: btoa(JSON.stringify({ data: { items: [{ price: id * 100 }] } })),
+              };
+            }
+            return {
+              ok: true, status: 200, contentType: "text/html", finalUrl: it.url,
+              bodyBase64: btoa(`<h1>Item</h1><span>Price: $${it.url.endsWith("a") ? 19 : 29}</span>`),
+            };
+          }),
+        };
+      }
+      return { url: "https://a.example/", tabId: 70 };
+    };
+
+    seenOps.length = 0;
+    const jsonRes = await call("fetch", {
+      urls: ["https://a.example/json/1", "https://a.example/json/2"],
+      extract: "json:data.items[0].price",
+    });
+    expect(jsonRes.ok).toBe(true);
+    expect(jsonRes.text).toContain("Fetched 2/2 URLs");
+    expect(jsonRes.text).toContain("| 100");
+    expect(jsonRes.text).toContain("| 200");
+    expect(seenOps.map((o) => o.op)).toEqual(["fetchBatch"]);
+    expect(seenOps[0].params.items).toHaveLength(2);
+    expect(seenOps[0].params.followRedirects).toBe(false);
+
+    seenOps.length = 0;
+    const regRes = await call("fetch", {
+      urls: ["https://a.example/page-a", "https://a.example/page-b"],
+      extract: "regex:Price:\\s*\\$(\\d+)",
+      saveDir: "batch-run",
+    });
+    expect(regRes.ok).toBe(true);
+    expect(regRes.text).toContain("Fetched 2/2 URLs");
+    expect(regRes.text).toContain("| 19");
+    expect(regRes.text).toContain("| 29");
+    expect(seenOps.map((o) => o.op)).toEqual(["fetchBatch"]);
+    const savedA = join(DL_DIR, "batch-run", "001-page-a.html");
+    const savedB = join(DL_DIR, "batch-run", "002-page-b.html");
+    expect(regRes.text).toContain(`→ ${savedA}`);
+    expect(regRes.text).toContain(`→ ${savedB}`);
+    expect(readFileSync(savedA, "utf8")).toContain("Price: $19");
+    expect(readFileSync(savedB, "utf8")).toContain("Price: $29");
+
+    seenOps.length = 0;
+    const cross = await call("fetch", {
+      urls: ["https://a.example/json/1", "https://evil.other.test/secret"],
+    });
+    expect(cross.ok).toBe(false);
+    expect(cross.text).toContain("limited to a.example");
+    expect(seenOps.length).toBe(0);
+  });
+
+  test("do coalesces fillForm + consecutive select + read into 1 batch op, redacts values, and runs waitFor", async () => {
+    opHandler = (req) => {
+      if (req.op === "batch") {
+        return {
+          url: "https://a.example/checkout",
+          tabId: 70,
+          results: req.params.steps.map((st: any) =>
+            st.op === "read"
+              ? { ok: true, op: "read", value: "Total: $42" }
+              : { ok: true, op: st.op, summary: `${st.op} [${st.ref}]` },
+          ),
+        };
+      }
+      if (req.op === "waitFor") {
+        return { url: "https://a.example/checkout", tabId: 70, waitedMs: 12 };
+      }
+      return { url: "https://a.example/checkout", tabId: 70 };
+    };
+
+    seenOps.length = 0;
+    const r = await call("do", {
+      steps: [
+        { fillForm: { "1": "alice@example.com", "2": "TopSecretPass99!" } },
+        { ref: 3, select: "Express" },
+        { read: 4 },
+        { waitFor: { text: "Order confirmed" } },
+      ],
+      finalSnapshot: false,
+    });
+    expect(r.ok).toBe(true);
+    expect(r.text).toContain("Done: 4 steps");
+    expect(r.text).toContain("fillForm (2 fields)");
+    expect(r.text).toContain("Total: $42");
+    expect(r.text).toContain("Matched in 12 ms");
+    expect(r.text).not.toContain("alice@example.com");
+    expect(r.text).not.toContain("TopSecretPass99!");
+
+    const batches = seenOps.filter((o) => o.op === "batch");
+    expect(batches).toHaveLength(1);
+    expect(batches[0].params.steps).toEqual([
+      { op: "fill", ref: 1, value: "alice@example.com" },
+      { op: "fill", ref: 2, value: "TopSecretPass99!" },
+      { op: "select", ref: 3, value: "Express" },
+      { op: "read", ref: 4 },
+    ]);
+    expect(seenOps.map((o) => o.op)).toEqual(["batch", "waitFor"]);
+    expect(seenOps[1].params.text).toBe("Order confirmed");
+
+    // Batched ref+fill also redacts the filled value with ‹N chars›
+    seenOps.length = 0;
+    const redacted = await call("do", {
+      steps: [
+        { ref: 5, fill: "HiddenValue123" },
+        { read: 6 },
+      ],
+      finalSnapshot: false,
+    });
+    expect(redacted.ok).toBe(true);
+    expect(redacted.text).toContain("‹14 chars›");
+    expect(redacted.text).not.toContain("HiddenValue123");
+    expect(seenOps.map((o) => o.op)).toEqual(["batch"]);
+  });
+
+  test("do emits progress frames on the control socket during multi-step runs", async () => {
+    opHandler = (req) => {
+      if (req.op === "batch") {
+        return {
+          url: "https://a.example/checkout",
+          tabId: 70,
+          results: req.params.steps.map((st: any) => ({ ok: true, op: st.op, summary: `${st.op} [${st.ref}]` })),
+        };
+      }
+      if (req.op === "waitFor") {
+        return { url: "https://a.example/checkout", tabId: 70, waitedMs: 8 };
+      }
+      return { url: "https://a.example/checkout", tabId: 70 };
+    };
+
+    progressFrames.length = 0;
+    const r = await call("do", {
+      steps: [
+        { fillForm: { "1": "a@b.c", "2": "pw" } },
+        { ref: 3, select: "Standard" },
+        { wait: 10 },
+        { waitFor: { text: "Done" } },
+      ],
+      finalSnapshot: false,
+    });
+    expect(r.ok).toBe(true);
+    const mine = progressFrames.filter((f) => f.id === r.id);
+    expect(mine.length).toBeGreaterThanOrEqual(4);
+    for (const f of mine) {
+      expect(f.type).toBe("progress");
+      expect(f.total).toBe(4);
+      expect(f.progress).toBeGreaterThanOrEqual(1);
+      expect(f.progress).toBeLessThanOrEqual(4);
+      expect(typeof f.message).toBe("string");
+      expect(f.message.length).toBeGreaterThan(0);
+    }
+    expect(mine.map((f) => f.progress)).toContain(1);
+    expect(mine.map((f) => f.progress)).toContain(2);
+    expect(mine.map((f) => f.progress)).toContain(3);
+    expect(mine.map((f) => f.progress)).toContain(4);
+  });
+});

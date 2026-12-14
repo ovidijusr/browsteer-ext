@@ -71,11 +71,12 @@ export function siteAllowed(s: Settings, host: string | null): boolean {
 }
 
 // ── Read-only ────────────────────────────────────────────────────────────────
-const READS = new Set(["snapshot", "links", "form", "href", "scan", "read", "html", "options", "pulse", "tabs", "requests", "pageFetch", "fetch"]);
+const READS = new Set(["snapshot", "links", "form", "href", "scan", "read", "html", "options", "pulse", "tabs", "requests", "pageFetch", "fetch", "waitFor", "fetchBatch"]);
 /** Does this op change the page, or anything on the site? */
 export function isWrite(op: string, params: any): boolean {
   if (!READS.has(op)) return true;
   if (op === "fetch" || op === "pageFetch") { const m = String(params?.method ?? "GET").toUpperCase(); return m !== "GET" && m !== "HEAD"; }
+  if (op === "fetchBatch") return Array.isArray(params?.items) && params.items.some((it: any) => { const m = String(it?.method ?? "GET").toUpperCase(); return m !== "GET" && m !== "HEAD"; });
   return false;
 }
 
@@ -105,7 +106,7 @@ export function refusal(s: Settings, op: string, params: any, host: string | nul
     return "Browsteer is locked in this browser. Ask the user to open the page, click the Browsteer button and choose “Allow Claude on …” for that site.";
   if (s.readOnly && isWrite(op, params))
     return `This browser is in read-only mode, so '${op}' is refused. Reading (snapshot, read, links, form) still works. The user can turn off “Read only” in the Browsteer popup.`;
-  if (op === "tabs" || op === "requests") return null; // filtered per entry instead
+  if (op === "tabs" || op === "requests" || (op === "fetchBatch" && host === null)) return null; // filtered per entry instead
   if (!siteAllowed(s, host)) {
     if (!host) return "This address is not a web page Browsteer can work on.";
     return s.block.some((e) => covers(e, host))

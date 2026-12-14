@@ -7,6 +7,9 @@ import { fileURLToPath } from "node:url";
 
 export const VERSION: string = JSON.parse(readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8")).version;
 
+/** Oldest extension version that speaks all current bridge ops (YOLO, tabs, activity, targeting providers, upload, form, scan). */
+export const MIN_EXT_VERSION = "2.2.0";
+
 /** Compare dotted numeric versions: <0 when a is older than b, 0 when equal, >0 when newer. */
 export function cmpVersion(a: string, b: string): number {
   const pa = a.split(".").map((n) => parseInt(n, 10) || 0);
@@ -18,11 +21,19 @@ export function cmpVersion(a: string, b: string): number {
   return 0;
 }
 
-/** What to tell the caller when the browser extension and the bridge disagree, or null when they match. */
-export function extensionVersionNote(ext: string | null | undefined, bridge = VERSION): string | null {
+/** True when the extension version is within the protocol-compatible range [minExt, bridge]. */
+export function isExtensionCompatible(ext: string | null | undefined, bridge = VERSION, minExt = MIN_EXT_VERSION): boolean {
+  return !!ext && cmpVersion(ext, minExt) >= 0 && cmpVersion(ext, bridge) <= 0;
+}
+
+/** What to tell the caller when the browser extension and the bridge disagree, or null when they are compatible. */
+export function extensionVersionNote(ext: string | null | undefined, bridge = VERSION, minExt = MIN_EXT_VERSION): string | null {
   if (!ext) return `⚠ The browser extension did not report its version, so it is older than the bridge (v${bridge}). Update it (see "Updating" in the README).`;
   const d = cmpVersion(ext, bridge);
   if (d === 0) return null;
-  if (d < 0) return `⚠ The browser extension is v${ext}, the bridge is v${bridge}. Firefox installs the new version by itself within a day (about:addons → ⚙ → Check for Updates does it now); a Chrome or temporary install needs a reload of the rebuilt extension.`;
+  if (d < 0) {
+    if (cmpVersion(ext, minExt) >= 0) return null;
+    return `⚠ The browser extension is v${ext} (bridge v${bridge} needs v${minExt}+). Firefox installs the new version by itself within a day (about:addons → ⚙ → Check for Updates does it now); a Chrome or temporary install needs a reload of the rebuilt extension.`;
+  }
   return `⚠ The browser extension is v${ext}, newer than the bridge (v${bridge}). Run \`bun run update\` in the Browsteer folder.`;
 }

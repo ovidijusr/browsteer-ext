@@ -18,7 +18,7 @@ type Card = { bar: Tone; tone: Tone; icon: IconName; state: string; host?: strin
 let key = "";
 let yoloActive = false;
 let bridgeDir: string | null = null;
-let updateFix: "prompt" | "check" | "reload" = "prompt";
+let updateFix: "prompt" | "amo" | "reload" = "prompt";
 let acts: { primary?: Act; secondary?: Act } = {};
 let blockedHost = "";
 let refusedOrigin = "";
@@ -207,19 +207,20 @@ function paintRefused(origin: string) {
   setText($("refAlt"), `Or by hand: add it to "extensions" in \`${CONFIG_FILE}\`. The extension connects again by itself.`);
 }
 
-/** The extension and the bridge update separately; say so when they disagree, with the fix as one action. */
+/** The extension and the bridge update separately; say so when they disagree incompatibly, with the fix as one action. */
 function paintUpdate(s: Status) {
-  const mismatch = s.connected && s.hubVersion !== null && s.hubVersion !== s.version;
+  const extOld = s.hubVersion !== null && newer(s.hubVersion, s.version);
+  const bridgeOld = s.hubVersion !== null && newer(s.version, s.hubVersion);
+  const mismatch = s.connected && (bridgeOld || (extOld && (!s.minExtVersion || newer(s.minExtVersion, s.version))));
   show("update", mismatch);
   if (!mismatch) return;
-  const extOld = newer(s.hubVersion!, s.version);
-  updateFix = !extOld ? "prompt" : s.firefox ? "check" : "reload";
+  updateFix = !extOld ? "prompt" : s.firefox ? "amo" : "reload";
   bridgeDir = s.bridgeDir;
   $("updText").textContent = extOld
     ? `This extension (v${s.version}) is older than the bridge (v${s.hubVersion}). Some actions may fail until it updates.`
     : `The bridge (v${s.hubVersion}) is older than this extension (v${s.version}). Some actions may fail until it updates.`;
-  $("updAct").textContent = updateFix === "prompt" ? "Copy update prompt for Claude Code" : updateFix === "check" ? "Update now" : "Reload extension";
-  const alt = updateFix === "prompt" ? "Or run in a terminal:" : updateFix === "check" ? "Or in about:addons: gear menu, Check for Updates." : "";
+  $("updAct").textContent = updateFix === "prompt" ? "Copy update prompt for Claude Code" : updateFix === "amo" ? "Open on addons.mozilla.org" : "Reload extension";
+  const alt = updateFix === "prompt" ? "Or run in a terminal:" : updateFix === "amo" ? "Or in about:addons: gear menu → Check for Updates." : "";
   show("updAlt", !!alt);
   setText($("updAlt"), alt);
   show("updCmd", updateFix === "prompt");
@@ -321,17 +322,8 @@ $("refCopy").addEventListener("click", () => { if (refusedOrigin) copyWithFeedba
 
 $("updAct").addEventListener("click", async () => {
   if (updateFix === "prompt") return copyWithFeedback($("updAct"), updatePrompt(bridgeDir), "Copied. Paste it into Claude Code");
+  if (updateFix === "amo") { await ext.tabs.create({ url: "https://addons.mozilla.org/firefox/addon/browsteer/" }); window.close(); return; }
   if (updateFix === "reload") return ext.runtime.reload();
-  $("updAct").textContent = "Checking…";
-  try {
-    const check = (ext.runtime as any).requestUpdateCheck;
-    if (typeof check !== "function") throw new Error("not supported");
-    // Chrome resolves to {status}, Firefox to [status, details].
-    const r = await check();
-    const status = Array.isArray(r) ? r[0] : r?.status ?? r;
-    if (status === "update_available") { ext.runtime.reload(); return; }
-    $("updAct").textContent = status === "throttled" ? "Try again in a minute" : "No update yet";
-  } catch { $("updAct").textContent = "Use about:addons"; }
 });
 
 // Settings and the setup guide open as tabs (runtime.openOptionsPage can fail silently when the popup closes).

@@ -62,6 +62,7 @@
     connected: true,
     version: VERSION,
     hubVersion: VERSION,
+    minExtVersion: VERSION,
     bridgeDir: "/Users/sam/code/browsteer-ext",
     firefox: false,
     settings: { armedUntil: 0, alwaysOn: false, readOnly: false, siteMode: "allow", allow: [], block: [], yolo: false },
@@ -75,12 +76,12 @@
   // Each state is a change to the base. Popup and setup page states share the list.
   const STATES = {
     // The bridge does not trust this extension (a store install next to an unpacked one, say).
-    refused: (s) => { s.connected = false; s.hubVersion = null; s.jev = null; s.refused = "chrome-extension://adffpefpkgmmeakcpfmgkbpogeljjaan"; },
-    "bridge-off": (s) => { s.connected = false; s.hubVersion = null; s.jev = null; },
+    refused: (s) => { s.connected = false; s.hubVersion = null; s.minExtVersion = null; s.jev = null; s.refused = "chrome-extension://adffpefpkgmmeakcpfmgkbpogeljjaan"; },
+    "bridge-off": (s) => { s.connected = false; s.hubVersion = null; s.minExtVersion = null; s.jev = null; },
     // A fresh install: the popup offers only "Finish setup".
-    fresh: (s) => { s.connected = false; s.hubVersion = null; s.jev = null; s.setupDone = false; },
+    fresh: (s) => { s.connected = false; s.hubVersion = null; s.minExtVersion = null; s.jev = null; s.setupDone = false; },
     // The setup guide, one state per step.
-    "setup-1": (s) => { s.connected = false; s.hubVersion = null; s.jev = null; s.setupDone = false; },
+    "setup-1": (s) => { s.connected = false; s.hubVersion = null; s.minExtVersion = null; s.jev = null; s.setupDone = false; },
     "setup-2": (s) => { s.setupDone = false; },
     "setup-3": (s) => { s.setupDone = false; s.settings.armedUntil = soon; s.settings.allow = ["github.com"]; },
     "setup-finished": () => {},
@@ -102,8 +103,8 @@
     blocked: (s) => { s.settings.armedUntil = soon; s.settings.block = ["github.com"]; },
     "read-only": (s) => { s.settings.armedUntil = soon; s.settings.allow = ["github.com"]; s.settings.readOnly = true; },
     "bridge-old": (s) => { s.hubVersion = "2.0.1"; s.settings.armedUntil = soon; s.settings.allow = ["github.com"]; },
-    "firefox-old": (s) => { s.firefox = true; s.hubVersion = VERSION.replace(/^\d+/, (m) => String(+m + 1)); s.settings.armedUntil = soon; s.settings.allow = ["github.com"]; },
-    mismatch: (s) => { s.hubVersion = VERSION.replace(/^\d+/, (m) => String(+m + 1)); s.settings.armedUntil = soon; s.settings.allow = ["github.com"]; },
+    "firefox-old": (s) => { const next = VERSION.replace(/^\d+/, (m) => String(+m + 1)); s.firefox = true; s.hubVersion = next; s.minExtVersion = next; s.settings.armedUntil = soon; s.settings.allow = ["github.com"]; },
+    mismatch: (s) => { const next = VERSION.replace(/^\d+/, (m) => String(+m + 1)); s.hubVersion = next; s.minExtVersion = next; s.settings.armedUntil = soon; s.settings.allow = ["github.com"]; },
     "yolo-blocked": (s) => { s.settings.yolo = true; s.settings.yoloSince = Date.now() - 47 * 60_000; s.settings.allow = ["github.com"]; s.settings.block = ["github.com"]; s.pairedAt = Date.now() - 2 * 60_000; },
     yolo: (s) => { s.settings.block = ["mybank.example"]; s.settings.yolo = true; s.settings.yoloSince = Date.now() - 47 * 60_000; s.settings.allow = ["github.com"]; s.pairedAt = Date.now() - 2 * 60_000; },
     "no-site": (s) => { s.settings.armedUntil = soon; s.site = null; },

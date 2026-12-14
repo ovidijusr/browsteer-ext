@@ -45,7 +45,7 @@ const working = (() => {
   } catch {}
   return () => {
     if (!bar) return;
-    bar.style.display = "block";
+    if (bar.style.display !== "block") bar.style.display = "block";
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => { if (bar) bar.style.display = "none"; }, 4000);
   };
@@ -381,6 +381,220 @@ function toast(msg: string) {
   setTimeout(() => t.remove(), 2500);
 }
 
+// ── Event-driven waitFor ─────────────────────────────────────────────────────
+// Uses MutationObserver (which is NOT throttled in background tabs) plus
+// popstate/hashchange instead of polling from the hub.
+interface WaitForParams {
+  text?: string;
+  textGone?: string;
+  selector?: string;
+  selectorGone?: string;
+  enabled?: string | number;
+  urlIncludes?: string;
+  timeoutMs?: number;
+}
+
+function doWaitFor(params: WaitForParams = {}) {
+  const rawTimeout = Number(params?.timeoutMs ?? 10_000);
+  const timeoutMs = Math.min(Math.max(Number.isFinite(rawTimeout) ? rawTimeout : 10_000, 100), 30_000);
+
+  const hasText = typeof params?.text === "string" && params.text.length > 0;
+  const hasTextGone = typeof params?.textGone === "string" && params.textGone.length > 0;
+  const hasSelector = typeof params?.selector === "string" && params.selector.length > 0;
+  const hasSelectorGone = typeof params?.selectorGone === "string" && params.selectorGone.length > 0;
+  const hasEnabled = params?.enabled != null && params.enabled !== "";
+  const hasUrlIncludes = typeof params?.urlIncludes === "string" && params.urlIncludes.length > 0;
+
+  if (!hasText && !hasTextGone && !hasSelector && !hasSelectorGone && !hasEnabled && !hasUrlIncludes) {
+    return { matched: true, waitedMs: 0, url: location.href, title: document.title };
+  }
+
+  const unmet = (): string[] => {
+    const pending: string[] = [];
+    const bodyText = hasText || hasTextGone ? (document.body?.innerText ?? "") : "";
+    if (hasText && !bodyText.includes(params.text!)) pending.push(`text "${params.text}"`);
+    if (hasTextGone && bodyText.includes(params.textGone!)) pending.push(`textGone "${params.textGone}"`);
+    if (hasSelector && !document.querySelector(params.selector!)) pending.push(`selector "${params.selector}"`);
+    if (hasSelectorGone && document.querySelector(params.selectorGone!)) pending.push(`selectorGone "${params.selectorGone}"`);
+    if (hasEnabled) {
+      const el = typeof params.enabled === "number"
+        ? getRef(params.enabled)
+        : document.querySelector(String(params.enabled));
+      if (!el || !el.isConnected || (el as any).disabled === true || el.getAttribute("aria-disabled") === "true") {
+        pending.push(`enabled ${typeof params.enabled === "number" ? `[${params.enabled}]` : `"${params.enabled}"`}`);
+      }
+    }
+    if (hasUrlIncludes && !location.href.includes(params.urlIncludes!)) pending.push(`urlIncludes "${params.urlIncludes}"`);
+    return pending;
+  };
+
+  if (unmet().length === 0) {
+    return { matched: true, waitedMs: 0, url: location.href, title: document.title };
+  }
+
+  const started = Date.now();
+  return new Promise((resolvePromise, rejectPromise) => {
+    let done = false;
+    let observer: MutationObserver | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (observer) { observer.disconnect(); observer = null; }
+      window.removeEventListener("popstate", check);
+      window.removeEventListener("hashchange", check);
+      if (timer != null) { clearTimeout(timer); timer = null; }
+    };
+
+    const check = () => {
+      if (done) return;
+      try {
+        if (unmet().length === 0) {
+          done = true;
+          cleanup();
+          resolvePromise({ matched: true, waitedMs: Date.now() - started, url: location.href, title: document.title });
+        }
+      } catch (e) {
+        done = true;
+        cleanup();
+        rejectPromise(e);
+      }
+    };
+
+    observer = new MutationObserver(check);
+    observer.observe(document.documentElement ?? document, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["disabled", "aria-disabled", "class", "style", "hidden"],
+    });
+    window.addEventListener("popstate", check);
+    window.addEventListener("hashchange", check);
+
+    timer = setTimeout(() => {
+      if (done) return;
+      let pending: string[];
+      try {
+        pending = unmet();
+      } catch (e) {
+        done = true;
+        cleanup();
+        rejectPromise(e);
+        return;
+      }
+      done = true;
+      cleanup();
+      if (pending.length === 0) {
+        resolvePromise({ matched: true, waitedMs: Date.now() - started, url: location.href, title: document.title });
+        return;
+      }
+      rejectPromise(new Error(`Timed out after ${timeoutMs}ms waiting for ${pending.join(", ")} on ${location.href}`));
+    }, timeoutMs);
+  });
+}
+
+// ── Single-message DOM transaction batch ─────────────────────────────────────
+interface BatchStep {
+  op: "fill" | "type" | "select" | "click" | "press" | "read";
+  ref?: number;
+  x?: number;
+  y?: number;
+  value?: string;
+  key?: string;
+  commit?: boolean;
+  confirm?: boolean;
+}
+
+interface BatchStepResult {
+  ok: boolean;
+  op: string;
+  summary?: string;
+  value?: string;
+  el?: { role: string; name: string };
+  error?: string;
+}
+
+function runBatchStep(step: BatchStep, op: string): BatchStepResult {
+  switch (op) {
+    case "fill": {
+      const r = doFill(step.ref!, String(step.value ?? ""));
+      return { ok: true, op, summary: `filled [${step.ref}]`, el: r.el };
+    }
+    case "type": {
+      const el = resolve(step.ref!);
+      const r = typeInto(el, String(step.value ?? ""), { commit: !!step.commit });
+      return {
+        ok: true,
+        op,
+        summary: `typed into [${step.ref}] (${r.how}${r.stuck ? "" : ", did not stick"})`,
+        value: r.value,
+        el: about(el),
+      };
+    }
+    case "select": {
+      const r = doSelect(step.ref!, String(step.value ?? ""));
+      return { ok: true, op, summary: `selected "${r.selected}" in [${step.ref}]`, value: r.selected, el: r.el };
+    }
+    case "click": {
+      if (step.ref == null && step.x != null) {
+        if (step.y == null) throw new Error("click step with x also requires y.");
+        const r = doClickAt(step.x, step.y, step.confirm === true);
+        return { ok: true, op, summary: `clicked (${step.x}, ${step.y}) -> ${r.hit}` };
+      }
+      const r = doClick(step.ref!, step.confirm === true);
+      return {
+        ok: true,
+        op,
+        summary: `clicked [${step.ref}]${r.el.name ? ` "${r.el.name}"` : ""}`,
+        el: r.el,
+      };
+    }
+    case "press": {
+      if (typeof step.key !== "string" || !step.key) throw new Error("press step requires key.");
+      const r = doPress(step.key, step.ref, step.confirm === true);
+      return {
+        ok: true,
+        op,
+        summary: `pressed ${r.pressed}${step.ref != null ? ` on [${step.ref}]` : ""}`,
+      };
+    }
+    case "read": {
+      const r = doRead(step.ref!);
+      return { ok: true, op, summary: `read [${step.ref}]`, value: r.text };
+    }
+    default:
+      throw new Error(`Unsupported batch step op '${op}'`);
+  }
+}
+
+function doBatch(params: { steps?: BatchStep[] } = {}) {
+  const steps = params?.steps;
+  if (!Array.isArray(steps)) throw new Error("batch requires a steps array.");
+  if (steps.length > 50) throw new Error(`batch accepts at most 50 steps (got ${steps.length}).`);
+
+  const results: BatchStepResult[] = [];
+  let stoppedAt: number | undefined;
+
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    const op = String(step?.op ?? "");
+    try {
+      results.push(runBatchStep(step, op));
+    } catch (e: any) {
+      results.push({ ok: false, op, error: String(e?.message ?? e) });
+      stoppedAt = i + 1;
+      break;
+    }
+  }
+
+  return {
+    results,
+    url: location.href,
+    title: document.title,
+    ...(stoppedAt != null ? { stoppedAt } : {}),
+  };
+}
+
 // ── Bridge message handler (relayed by the background service worker) ─────────
 function handleOp(op: string, params: any): unknown {
   switch (op) {
@@ -420,6 +634,8 @@ function handleOp(op: string, params: any): unknown {
     case "read": return doRead(params.ref);
     case "html": return doHtml(params.ref, params.clean ?? true, params.up ?? 0, params.offset ?? 0, params.maxBytes ?? 50_000);
     case "press": return doPress(params.key, params.ref, params.confirm === true);
+    case "waitFor": return doWaitFor(params);
+    case "batch": return doBatch(params);
     case "pick": return startPicker(); // returns a Promise (waits for the user)
     case "pageFetch": return pageFetch(params);
     default: throw new Error(`Unknown op '${op}'`);
@@ -441,7 +657,7 @@ ext.runtime.onMessage.addListener(
       sendResponse({ ok: false, error: `The tab moved to ${location.hostname} while this request was on its way, so nothing was done. Take a new browser_snapshot.` });
       return false;
     }
-    if (msg.op !== "pick") { working(); touchDialogs(); }
+    if (msg.op !== "pick" && msg.op !== "pulse") { working(); touchDialogs(); }
     // handleOp may return a value or a Promise (pick waits for a click) — await both.
     Promise.resolve()
       .then(() => handleOp(msg.op, msg.params))
@@ -455,3 +671,5 @@ ext.runtime.onMessage.addListener(
     return true; // async response
   }
 );
+
+try { Promise.resolve(ext.runtime.sendMessage({ type: "contentReady", url: location.href })).catch(() => {}); } catch {}
