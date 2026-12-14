@@ -60,6 +60,76 @@ function normHost(host: string | undefined | null): string | null {
   const h = host.toLowerCase().replace(/\.+$/, "");
   return h || null;
 }
+function stripBrackets(host: string): string {
+  return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+}
+function parseMappedIPv4(bare: string): [number, number, number, number] | null {
+  const dotted = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+  if (dotted) {
+    const nums = dotted.slice(1).map(Number);
+    if (nums.every((n) => n >= 0 && n <= 255)) return nums as [number, number, number, number];
+  }
+  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(bare);
+  if (hex) {
+    const hi = parseInt(hex[1], 16), lo = parseInt(hex[2], 16);
+    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+  if (v4) {
+    const nums = v4.slice(1).map(Number);
+    if (nums.every((n) => n >= 0 && n <= 255)) return nums as [number, number, number, number];
+  }
+  return null;
+}
+const METADATA_HOSTS = new Set([
+  "169.254.169.254",
+  "169.254.170.2",
+  "metadata.google.internal",
+  "fd00:ec2::254",
+]);
+/** Cloud instance metadata hosts — refused even in YOLO mode unless explicitly allowlisted. */
+export function isMetadataHost(host: string | undefined | null): boolean {
+  const h = normHost(host);
+  if (!h) return false;
+  const bare = stripBrackets(h);
+  if (METADATA_HOSTS.has(bare)) return true;
+  const v4 = parseMappedIPv4(bare);
+  if (v4) {
+    const ip = v4.join(".");
+    if (METADATA_HOSTS.has(ip)) return true;
+  }
+  return false;
+}
+/** Private, loopback, link-local, or unspecified IP/host (used to block public→local SSRF redirects). */
+export function isPrivateHost(host: string | undefined | null): boolean {
+  const h = normHost(host);
+  if (!h) return false;
+  const bare = stripBrackets(h);
+  if (bare === "localhost" || bare.endsWith(".localhost")) return true;
+  if (bare === "::1" || bare === "0:0:0:0:0:0:0:1" || bare === "::") return true;
+  if (/^(?:fc|fd)[0-9a-f]{0,2}:/i.test(bare) || /^fe[89ab][0-9a-f]:/i.test(bare)) return true;
+  const v4 = parseMappedIPv4(bare);
+  if (!v4) return false;
+  const [a, b] = v4;
+  return (
+    a === 127 ||
+    a === 10 ||
+    a === 0 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254)
+  );
+}
+export function isExplicitlyAllowlisted(s: Settings, host: string | undefined | null): boolean {
+  const h = normHost(host);
+  if (!h) return false;
+  const bare = stripBrackets(h);
+  return s.allow.some((e) => {
+    const ne = normHost(e);
+    if (!ne) return false;
+    return stripBrackets(ne) === bare || covers(e, h);
+  });
+}
 /** Host of a web address, or null for anything that is not http(s). */
 export function hostOf(url: string | undefined | null): string | null {
   try {
@@ -78,6 +148,7 @@ export function siteAllowed(s: Settings, host: string | null): boolean {
   const h = normHost(host);
   if (!h) return false;
   if (s.block.some((e) => covers(e, h))) return false; // a block always wins, even in YOLO
+  if (isMetadataHost(h) && !isExplicitlyAllowlisted(s, h)) return false;
   return s.yolo || s.siteMode === "block" || s.allow.some((e) => covers(e, h));
 }
 
@@ -128,6 +199,9 @@ export function yoloRefusal(s: Settings, op: string, params: any, host: string |
       : host,
   );
   if (effectiveHost && s.block.some((e) => covers(e, effectiveHost))) return `${effectiveHost} is on the user's blocked list. Even in YOLO mode Browsteer will not read or operate it.`;
+  if (effectiveHost && isMetadataHost(effectiveHost) && !isExplicitlyAllowlisted(s, effectiveHost)) {
+    return `${effectiveHost} is a cloud metadata address and is refused even in YOLO mode unless explicitly allowlisted.`;
+  }
   const needsWebHost = WEB_HOST_OPS.has(op) || (op === "openTab" && Boolean(params?.url) && params.url !== "about:blank");
   if (needsWebHost && !effectiveHost) return "This address is not a web page Browsteer can work on. Even in YOLO mode only http(s) web pages are allowed.";
   return null;
@@ -146,6 +220,12 @@ export function refusal(s: Settings, op: string, params: any, host: string | nul
   if (s.readOnly && isWrite(op, params))
     return `This browser is in read-only mode, so '${op}' is refused. Reading (snapshot, read, links, form) still works. The user can turn off “Read only” in the Browsteer popup.`;
   const h = normHost(host);
+  if (h && s.block.some((e) => covers(e, h))) {
+    return `${h} is on the user's blocked list. Browsteer will not read or operate it.`;
+  }
+  if (h && isMetadataHost(h) && !isExplicitlyAllowlisted(s, h)) {
+    return `${h} is a cloud metadata address and is refused unless explicitly allowlisted.`;
+  }
   if (op === "tabs" || op === "requests" || (op === "fetchBatch" && h === null)) return null; // filtered per entry instead
   if (!siteAllowed(s, h)) {
     if (!h) return "This address is not a web page Browsteer can work on.";

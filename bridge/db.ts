@@ -63,12 +63,24 @@ export interface ActionRecord {
   detail?: unknown;
 }
 
+/** Strip query strings, fragments, and credentials from URLs before persisting to SQLite. */
+export function stripQuery(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      return u.origin + u.pathname;
+    }
+  } catch {}
+  return url.split(/[?#]/, 1)[0] || null;
+}
+
 export function logAction(a: ActionRecord): void {
   const who = actionContext.getStore()?.();
   insert.run({
     // Date.now() is intentional here — this is the bridge runtime, not a workflow script.
     $ts: Date.now(),
-    $tab_url: a.tab_url ?? who?.url ?? null,
+    $tab_url: stripQuery(a.tab_url ?? who?.url ?? null),
     $tool: a.tool,
     $ref: a.ref ?? null,
     $value: a.value ?? null,

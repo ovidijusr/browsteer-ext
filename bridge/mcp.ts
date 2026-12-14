@@ -124,8 +124,15 @@ function spawnHub() {
 }
 
 async function waitForHub(): Promise<string | null> {
+  const delays = [20, 40, 80, 150];
+  let attempt = 0;
   const end = Date.now() + 6000;
-  while (Date.now() < end) { try { return await openControl(); } catch (e) { if (e instanceof Denied) throw e; await Bun.sleep(200); } }
+  while (Date.now() < end) {
+    try { return await openControl(); } catch (e) {
+      if (e instanceof Denied) throw e;
+      await Bun.sleep(delays[Math.min(attempt++, delays.length - 1)]);
+    }
+  }
   throw new Error("could not reach or start the browsteer hub");
 }
 
@@ -215,7 +222,7 @@ const mcp = new McpServer(
     instructions:
       "Browsteer drives the user's real signed-in browser (Chrome, Edge, Brave, Firefox). " +
       "In YOLO mode (red toolbar icon), no pairing key is needed — call any browser_* tool directly (or pass browser:'firefox' if multiple YOLO browsers are open); otherwise call browser_pair({ key }) first. " +
-      "Snapshot lines `[N] role \"name\"` are actionable refs valid until the next DOM change/navigation. " +
+      "Snapshot lines `[N] role \"name\"` are actionable refs. Refs stay stable for the life of the page; use snapshot:'diff' after actions. " +
       "Prefer fast batched calls: browser_navigate({ url, snapshot:'interactive' }), browser_do (supports ref-based click/fill/fillForm/select/waitFor without Jev), browser_wait_for (never sleep blindly), and batch browser_fetch({ urls }) for multiple URLs.",
   },
 );
@@ -270,7 +277,7 @@ tool("browser_links", {
 
 tool("browser_form", {
   title: "Inspect form",
-  description: "List form controls with live values, *checked, *required, *disabled, and errors (passwords masked). Reassigns refs.",
+  description: "List form controls with live values, *checked, *required, *disabled, and errors (passwords masked). Uses page-lifetime refs.",
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   inputSchema: {
     ref: z.number().int().optional(),
@@ -300,6 +307,7 @@ tool("browser_fill", {
     value: z.string(),
     type: z.boolean().optional().describe("Keyboard typing fallback"),
     commit: z.boolean().optional().describe("Blur after typing"),
+    snapshot: ACTION_SNAPSHOT,
   },
 });
 
@@ -411,7 +419,7 @@ tool("browser_fetch", {
     saveTo: z.string().optional(),
     saveDir: z.string().optional(),
     extract: z.string().optional().describe("'json:a.b.0' or 'regex:<pat>'"),
-    maxBytes: z.number().int().positive().optional(),
+    maxBytes: z.number().int().min(1).max(100_000).optional(),
     preview: z.number().int().positive().optional(),
     headers: z.record(z.string(), z.string()).optional(),
     method: z.enum(["GET", "POST", "PUT", "PATCH"]).optional(),
@@ -442,7 +450,7 @@ tool("browser_html", {
     clean: z.boolean().optional(),
     up: z.number().int().optional(),
     offset: z.number().int().min(0).optional(),
-    maxBytes: z.number().int().optional(),
+    maxBytes: z.number().int().min(1).max(100_000).optional(),
   },
 });
 

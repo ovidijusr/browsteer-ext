@@ -233,7 +233,7 @@ describe("saveApiKey (bun run setup)", () => {
   });
 });
 
-import { findMany, findTarget, foldText, parseTail } from "../bridge/jev";
+import { findMany, findTarget, foldText, parseTail, lexicalFindResult, LEX_CONFIDENCE } from "../bridge/jev";
 import type { Provider } from "../bridge/targeting";
 
 describe("parseCandidates & slimTree: quotes, =value, and *state", () => {
@@ -426,6 +426,82 @@ describe("lexicalMatch upgraded local finder", () => {
     const elapsed = performance.now() - t0;
     expect(hit?.ref).toBe(343);
     expect(elapsed).toBeLessThan(5);
+  });
+
+  test("RELATIONAL_RE allows common form/button labels (First name, Last name, Not now, etc.)", () => {
+    const cands = parseCandidates(`URL: https://example.test/signup
+  [1] textbox "First name"
+  [2] textbox "Last name"
+  [3] button "Not now"
+  [4] button "Not interested"
+  [5] button "Last updated"
+  [6] checkbox "Do not track"`);
+
+    expect(lexicalMatch("First name", cands)).toMatchObject({ ref: 1, exact: true, confidence: LEX_CONFIDENCE.exact, calibrated: false });
+    expect(lexicalMatch("First name field", cands)).toMatchObject({ ref: 1, exact: true, confidence: LEX_CONFIDENCE.exact, calibrated: false });
+    expect(lexicalMatch("Last name", cands)).toMatchObject({ ref: 2, exact: true, confidence: LEX_CONFIDENCE.exact, calibrated: false });
+    expect(lexicalMatch("Last name input", cands)).toMatchObject({ ref: 2, exact: true, confidence: LEX_CONFIDENCE.exact, calibrated: false });
+    expect(lexicalMatch("Not now", cands)).toMatchObject({ ref: 3, exact: true, confidence: LEX_CONFIDENCE.exact, calibrated: false });
+    expect(lexicalMatch("Not interested", cands)).toMatchObject({ ref: 4, exact: true, confidence: LEX_CONFIDENCE.exact, calibrated: false });
+    expect(lexicalMatch("Last updated", cands)).toMatchObject({ ref: 5, exact: true, confidence: LEX_CONFIDENCE.exact, calibrated: false });
+    expect(lexicalMatch("Do not track", cands)).toMatchObject({ ref: 6, exact: true, confidence: LEX_CONFIDENCE.exact, calibrated: false });
+  });
+
+  test("RELATIONAL_RE still rejects positional, spatial/comparative, ordinal, and negated selector phrases", () => {
+    const cands = parseCandidates(`URL: https://example.test/results
+  [1] link "Search result"
+  [2] button "Item"
+  [3] link "Cheapest listing"
+  [4] checkbox "Accept terms" *checked
+  [5] button "Submit"`);
+
+    expect(lexicalMatch("first search result", cands)).toBeNull();
+    expect(lexicalMatch("last item", cands)).toBeNull();
+    expect(lexicalMatch("cheapest listing below", cands)).toBeNull();
+    expect(lexicalMatch("not checked", cands)).toBeNull();
+    expect(lexicalMatch("Accept terms not checked", cands)).toBeNull();
+    expect(lexicalMatch("2nd item", cands)).toBeNull();
+    expect(lexicalMatch("3rd result", cands)).toBeNull();
+    expect(lexicalMatch("#2 item", cands)).toBeNull();
+    expect(lexicalMatch("nth row", cands)).toBeNull();
+    expect(lexicalMatch("item without badge", cands)).toBeNull();
+    expect(lexicalMatch("other than Submit", cands)).toBeNull();
+    expect(lexicalMatch("except Submit", cands)).toBeNull();
+  });
+
+  test("honest confidence and calibration: typo < exact < 1.0, calibrated: false", () => {
+    const cands = parseCandidates(`URL: https://example.test
+  [1] button "Submit"
+  [2] button "Pirkti dabar"
+  [3] textbox "Search all music..."
+  [4] link "Settings"`);
+
+    const exactHit = lexicalMatch("Submit", cands)!;
+    const typoHit = lexicalMatch("submt", cands)!;
+    const fuzzyHit = lexicalMatch("pirkti", cands)!;
+    const partialBoxHit = lexicalMatch("the search box", cands)!;
+
+    expect(exactHit).toMatchObject({ ref: 1, exact: true, matchKind: "exact", confidence: 0.95, calibrated: false });
+    expect(typoHit).toMatchObject({ ref: 1, exact: false, matchKind: "typo", calibrated: false });
+    expect(fuzzyHit).toMatchObject({ ref: 2, exact: false, matchKind: "fuzzy", calibrated: false });
+    expect(partialBoxHit).toMatchObject({ ref: 3, exact: false, matchKind: "fuzzy", calibrated: false });
+
+    expect(typoHit.confidence).toBeLessThanOrEqual(LEX_CONFIDENCE.typoMax);
+    expect(fuzzyHit.confidence).toBeLessThanOrEqual(LEX_CONFIDENCE.fuzzyMax);
+    expect(partialBoxHit.confidence).toBeLessThanOrEqual(LEX_CONFIDENCE.fuzzyMax);
+    expect(typoHit.confidence).toBeLessThan(exactHit.confidence);
+    expect(exactHit.confidence).toBeLessThan(1.0);
+
+    // lexicalFindResult preserves honest confidence & calibrated: false
+    const exactRes = lexicalFindResult("Submit", exactHit, cands.length);
+    expect(exactRes).toMatchObject({ confidence: 0.95, calibrated: false, model: "lexical", provider: "lexical" });
+    expect(exactRes.ranked[0].p).toBe(0.95);
+
+    const typoRes = lexicalFindResult("submt", typoHit, cands.length);
+    expect(typoRes.calibrated).toBe(false);
+    expect(typoRes.confidence).toBe(typoHit.confidence);
+    expect(typoRes.confidence).toBeLessThanOrEqual(LEX_CONFIDENCE.typoMax);
+    expect(typoRes.ranked[0].p).toBe(typoHit.confidence);
   });
 });
 

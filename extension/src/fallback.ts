@@ -22,7 +22,7 @@
 import { createDialogs, relay, type DialogPolicy, type PolicyState } from "./dialogs";
 import {
   accessibleName, pointerName, hasPointer, refreshPointerRules, roleOf, assignRef, docEpoch, clean,
-  REAL_CONTROL_SEL,
+  isSensitiveField, REAL_CONTROL_SEL,
 } from "./snapshot";
 
 // ── Hit testing ──────────────────────────────────────────────────────────────
@@ -38,21 +38,35 @@ export function deepElementAt(doc: Document, x: number, y: number): Element | nu
 }
 
 /** The pointer/mouse sequence a real click produces, at (x, y), then the click. */
-export function realClick(target: HTMLElement, x: number, y: number): void {
+export function realClick(target: Element, x: number, y: number): void {
   const at = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, button: 0 };
   const down = { ...at, buttons: 1 };
-  const P = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+  const M = ctor(target, "MouseEvent") ?? ctor(target, "Event");
+  const P = ctor(target, "PointerEvent") ?? M;
   target.dispatchEvent(new P("pointerdown", { ...down, pointerType: "mouse", isPrimary: true } as PointerEventInit));
-  target.dispatchEvent(new MouseEvent("mousedown", down));
-  (target as HTMLElement).focus?.({ preventScroll: true } as FocusOptions);
+  target.dispatchEvent(new M("mousedown", down));
+  if (typeof (target as HTMLElement).focus === "function") {
+    (target as HTMLElement).focus({ preventScroll: true } as FocusOptions);
+  }
   target.dispatchEvent(new P("pointerup", { ...at, pointerType: "mouse", isPrimary: true } as PointerEventInit));
-  target.dispatchEvent(new MouseEvent("mouseup", at));
-  target.click();
+  target.dispatchEvent(new M("mouseup", at));
+  if (typeof (target as HTMLElement).click === "function") {
+    (target as HTMLElement).click();
+  } else {
+    // SVG / non-HTMLElement targets lack .click(): activate nearest clickable
+    // ancestor if present, otherwise dispatch a bubbling click event on hit.
+    const activatable = target.closest?.("a,button,[role=button]") as HTMLElement | null;
+    if (activatable && typeof activatable.click === "function") {
+      activatable.click();
+    } else {
+      target.dispatchEvent(new M("click", at));
+    }
+  }
 }
 
 export function clickAt(doc: Document, x: number, y: number): { hit: string } {
   const hit = deepElementAt(doc, x, y);
-  if (!(hit instanceof HTMLElement)) throw new Error(`Nothing clickable at (${x}, ${y}) — coordinates are viewport CSS pixels from browser_scan.`);
+  if (!hit) throw new Error(`Nothing clickable at (${x}, ${y}) — coordinates are viewport CSS pixels from browser_scan.`);
   realClick(hit, x, y);
   return { hit: describe(hit) };
 }
@@ -102,10 +116,13 @@ export function scan(doc: Document, opts: { root?: Element; step?: number; limit
   const L = Math.max(0, r.left), T = Math.max(0, r.top), R = Math.min(vw, r.right), B = Math.min(vh, r.bottom);
 
   const found = new Map<Element, true>();
+  const seenHits = new Set<Element>();
   for (let y = T + step / 2; y < B; y += step) {
     for (let x = L + step / 2; x < R; x += step) {
       const hit = deepElementAt(doc, x, y);
       if (!hit || hit === doc.body || hit === doc.documentElement) continue;
+      if (seenHits.has(hit)) continue;
+      seenHits.add(hit);
       const t = targetFor(hit);
       if (opts.root && !opts.root.contains(t) && t !== opts.root) continue;
       found.set(t, true);
@@ -208,7 +225,8 @@ export function typeInto(target: Element, value: string, opts: { commit?: boolea
   el.dispatchEvent(new (ctor(el, "Event"))("change", { bubbles: true }));
   if (opts.commit) el.blur();
   const now = valueOf(el);
-  return { how, value: now, stuck: now === value, field: describe(el) };
+  const redacted = isSensitiveField(el) || isSensitiveField(target);
+  return { how, value: redacted ? "[redacted]" : now, stuck: now === value, field: describe(el) };
 }
 
 // ── Dialogs ──────────────────────────────────────────────────────────────────

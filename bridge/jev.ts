@@ -62,7 +62,28 @@ export function memoMatch(memo: { role: string; name: string }, cands: Candidate
 // prefix/substring/edit-distance-1 typo tolerance, and *state hints while
 // staying conservative on relational targets and ambiguous ties.
 export const LEX_MIN_CHARS = 4;
-const RELATIONAL_RE = /\b(next to|near|beside|below|above|under|after|before|inside|within|except|not|other than|instead|second|third|last|first|nearest|closest|šalia|salia|po|virš|virs|ne|kitas|antras)\b/iu;
+export const LEX_CONFIDENCE = {
+  exact: 0.95,
+  fuzzyMax: 0.80,
+  typoMax: 0.78,
+} as const;
+
+export const RELATIONAL_RE = new RegExp(
+  [
+    // Positional references ("first search result", "last item", "second button", "top link", …)
+    // Excludes common literal field/label collocations like "First name (field)", "Last name (input)", "Last updated".
+    String.raw`\b(?:first|second|third|fourth|fifth|last|next|prev(?:ious)?|top|bottom|left|right)\s+(?!name\b|updated\b)(?:[\p{L}\p{N}-]+\s+)?(?:item|row|result|card|link|button|option|entry|match|one|tab|field|input|product|listing|comment|post|message|article|image|photo|video|email|track|song)s?\b`,
+    // Ordinals ("#2", "2nd", "3rd", "nth")
+    String.raw`(?:^|\s)#\d+\b`,
+    String.raw`\b(?:\d+(?:st|nd|rd|th)|nth)\b`,
+    // Spatial / comparative (EN + folded LT)
+    String.raw`\b(?:above|below|under|over|beside|next to|inside|within|nearest|closest|cheapest|most expensive|highest|lowest|largest|smallest|newest|oldest|topmost|bottommost|salia|virs)\b`,
+    // Negated selector intent (allows literal labels like "Not now", "Not interested", "Do not track")
+    String.raw`\bnot\s+(?:the|checked|selected|disabled|enabled|empty|active|open|expanded)\b`,
+    String.raw`\b(?:without|other than|except)\b`,
+  ].join("|"),
+  "iu",
+);
 
 const STOP_WORDS = new Set([
   "the", "a", "an", "to", "for", "of", "in", "on", "at", "by", "my", "this", "that",
@@ -191,19 +212,51 @@ function isEditDist1(a: string, b: string): boolean {
   return true;
 }
 
-function tokenSimilarity(qt: string, ct: string): number {
-  if (qt === ct) return 1.0;
-  if (qt.length >= 3 && ct.startsWith(qt)) return 0.78 + 0.12 * (qt.length / ct.length);
-  if (ct.length >= 4 && qt.startsWith(ct)) return 0.75 + 0.10 * (ct.length / qt.length);
-  if (isEditDist1(qt, ct)) return 0.76;
-  if (qt.length >= 4 && ct.includes(qt)) return 0.62 * (qt.length / ct.length);
-  return 0;
+type TokenMatchKind = "exact" | "fuzzy" | "typo" | "none";
+
+function tokenMatch(qt: string, ct: string): { sim: number; kind: TokenMatchKind } {
+  if (qt === ct) return { sim: 1.0, kind: "exact" };
+  if (qt.length >= 3 && ct.startsWith(qt)) return { sim: 0.78 + 0.12 * (qt.length / ct.length), kind: "fuzzy" };
+  if (ct.length >= 4 && qt.startsWith(ct)) return { sim: 0.75 + 0.10 * (ct.length / qt.length), kind: "fuzzy" };
+  if (isEditDist1(qt, ct)) return { sim: 0.76, kind: "typo" };
+  if (qt.length >= 4 && ct.includes(qt)) return { sim: 0.62 * (qt.length / ct.length), kind: "fuzzy" };
+  return { sim: 0, kind: "none" };
 }
 
 const LEX_MIN_SCORE = 0.65;
 const LEX_MIN_MARGIN = 0.12;
 
-export function lexicalMatch(target: string, cands: Candidate[]): Candidate | null {
+export type LexicalMatchKind = "exact" | "phrase" | "fuzzy" | "typo";
+
+export interface LexicalMatch extends Candidate {
+  /** True for exact folded name or whole-phrase matches; false for fuzzy/partial/typo matches. */
+  exact: boolean;
+  /** Honest heuristic confidence (< 1.0): 0.95 for exact/phrase, ≤ 0.80 for fuzzy/partial, ≤ 0.78 for typo. */
+  confidence: number;
+  /** Always false: lexical matching is a heuristic, not a calibrated model probability. */
+  calibrated: false;
+  matchKind: LexicalMatchKind;
+}
+
+/** Build a FindResult from a LexicalMatch with honest confidence and `calibrated: false`. */
+export function lexicalFindResult(target: string, hit: LexicalMatch, candidates: number): FindResult {
+  return {
+    target,
+    exists: hit.exact ? 1 : hit.confidence,
+    confidence: hit.confidence,
+    ranked: [{ ref: hit.ref, p: hit.confidence, role: hit.role, name: hit.name }],
+    candidates,
+    deduped: 0,
+    model: "lexical",
+    provider: "lexical",
+    calibrated: false,
+    inputTokens: 0,
+    outputTokens: 0,
+    requests: 0,
+  };
+}
+
+export function lexicalMatch(target: string, cands: Candidate[]): LexicalMatch | null {
   if (!target || !cands.length) return null;
   const foldedTarget = foldText(target).replace(/\s+/g, " ").trim();
   if (!foldedTarget) return null;
@@ -242,8 +295,9 @@ export function lexicalMatch(target: string, cands: Candidate[]): Candidate | nu
 
   const contentPhrase = contentTokens.join(" ");
 
-  let best: { cand: Candidate; score: number; key: string } | null = null;
-  let second: { cand: Candidate; score: number; key: string } | null = null;
+  type ScoredHit = { cand: Candidate; score: number; key: string; exact: boolean; matchKind: LexicalMatchKind };
+  let best: ScoredHit | null = null;
+  let second: ScoredHit | null = null;
   const seenKeys = new Map<string, number>();
 
   for (const c of cands) {
@@ -256,32 +310,46 @@ export function lexicalMatch(target: string, cands: Candidate[]): Candidate | nu
     const candPhrase = candTokens.join(" ");
 
     let nameScore = 0;
+    let exact = false;
+    let matchKind: LexicalMatchKind = "fuzzy";
 
     // Tier A: exact folded name match (either full target or content phrase)
     if (foldedTarget === foldedName || (contentPhrase && (contentPhrase === foldedName || contentPhrase === candPhrase))) {
       nameScore = 1.35;
+      exact = true;
+      matchKind = "exact";
     } else if (containsWholePhrase(foldedTarget, foldedName) || (candPhrase !== foldedName && containsWholePhrase(foldedTarget, candPhrase))) {
       // Tier B: candidate's complete normalized name is spelled as a whole phrase in the target.
       const matchedQueryTokens = contentTokens.length
         ? contentTokens.filter((qt) => candTokens.some((ct) => ct === qt || ct.startsWith(qt))).length / contentTokens.length
         : 1;
       nameScore = 1.10 + 0.15 * matchedQueryTokens + Math.min(0.08, candTokens.length * 0.02);
+      if (matchedQueryTokens >= 0.5) {
+        exact = true;
+        matchKind = "phrase";
+      } else {
+        exact = false;
+        matchKind = "fuzzy";
+      }
     } else if (contentTokens.length > 0) {
       // Tier C: token overlap + prefix + substring + edit-distance-1 fuzzy matching.
       let sumSim = 0;
       let matchedCount = 0;
       let matchedCandCount = 0;
+      let usedTypo = false;
       const usedCand = new Set<number>();
       for (const qt of contentTokens) {
         let bestSim = 0;
         let bestIdx = -1;
+        let bestKind: TokenMatchKind = "none";
         for (let ci = 0; ci < candTokens.length; ci++) {
-          const sim = tokenSimilarity(qt, candTokens[ci]);
-          if (sim > bestSim) { bestSim = sim; bestIdx = ci; }
+          const m = tokenMatch(qt, candTokens[ci]);
+          if (m.sim > bestSim) { bestSim = m.sim; bestIdx = ci; bestKind = m.kind; }
         }
         if (bestSim > 0) {
           sumSim += bestSim;
           matchedCount++;
+          if (bestKind === "typo") usedTypo = true;
           if (bestIdx >= 0 && !usedCand.has(bestIdx)) { usedCand.add(bestIdx); matchedCandCount++; }
         }
       }
@@ -290,8 +358,10 @@ export function lexicalMatch(target: string, cands: Candidate[]): Candidate | nu
         if (queryCoverage >= 0.55) {
           const candCoverage = matchedCandCount / candTokens.length;
           const phraseBonus = contentTokens.length >= 2 && containsWholePhrase(candPhrase, contentPhrase) ? 0.18 : 0;
-          const leadingBonus = tokenSimilarity(contentTokens[0], candTokens[0]) >= 0.76 ? 0.05 : 0;
+          const leadingBonus = tokenMatch(contentTokens[0], candTokens[0]).sim >= 0.76 ? 0.05 : 0;
           nameScore = queryCoverage * 0.80 + candCoverage * 0.15 + phraseBonus + leadingBonus;
+          exact = false;
+          matchKind = usedTypo ? "typo" : "fuzzy";
         }
       }
     }
@@ -336,15 +406,31 @@ export function lexicalMatch(target: string, cands: Candidate[]): Candidate | nu
 
     if (!best || score > best.score) {
       if (best && best.key !== key) second = best;
-      best = { cand: c, score, key };
+      best = { cand: c, score, key, exact, matchKind };
     } else if (best.key !== key && (!second || score > second.score)) {
-      second = { cand: c, score, key };
+      second = { cand: c, score, key, exact, matchKind };
     }
   }
 
   if (!best) return null;
   if (second && best.score - second.score < LEX_MIN_MARGIN) return null;
-  return best.cand;
+
+  let confidence: number;
+  if (best.exact) {
+    confidence = LEX_CONFIDENCE.exact;
+  } else if (best.matchKind === "typo") {
+    confidence = Math.min(LEX_CONFIDENCE.typoMax, Math.round((0.68 + Math.max(0, best.score - LEX_MIN_SCORE) * 0.25) * 100) / 100);
+  } else {
+    confidence = Math.min(LEX_CONFIDENCE.fuzzyMax, Math.round((0.70 + Math.max(0, best.score - LEX_MIN_SCORE) * 0.30) * 100) / 100);
+  }
+
+  return {
+    ...best.cand,
+    exact: best.exact,
+    confidence,
+    calibrated: false,
+    matchKind: best.matchKind,
+  };
 }
 
 // Warm the TLS connection at hub start so the first find is not the slow one.

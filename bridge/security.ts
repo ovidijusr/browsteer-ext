@@ -1,7 +1,7 @@
 // Hub security: who may connect, and what a connected session may reach.
 // Pure helpers plus the small amount of state kept under ~/.browsteer. hub.ts
 // decides when to call them; nothing here talks to the browser.
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
@@ -208,6 +208,31 @@ export function resolveSavePath(saveTo: string, downloadDir: string): { path: st
     if (lstatSync(out).isSymbolicLink()) return { error };
   } catch {}
   return { path: out };
+}
+
+/** Atomically write a downloaded file inside `rootDir`, refusing symlinks via O_NOFOLLOW. */
+export function writeFileSafely(targetPath: string, data: Uint8Array | Buffer, rootDir: string): string {
+  const checked = resolveSavePath(targetPath, rootDir);
+  if ("error" in checked) throw new Error(checked.error);
+  const resolved = checked.path;
+  mkdirSync(dirname(resolved), { recursive: true, mode: 0o700 });
+  const rechecked = resolveSavePath(resolved, rootDir);
+  if ("error" in rechecked) throw new Error(rechecked.error);
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0);
+  const fd = openSync(rechecked.path, flags, 0o600);
+  try {
+    const buf = data instanceof Uint8Array ? data : Buffer.from(data);
+    let offset = 0;
+    while (offset < buf.byteLength) {
+      const written = writeSync(fd, buf, offset, buf.byteLength - offset);
+      if (written <= 0) throw new Error(`Short write while saving ${rechecked.path}`);
+      offset += written;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  try { chmodSync(rechecked.path, 0o600); } catch {}
+  return rechecked.path;
 }
 
 // ── Uploads ──────────────────────────────────────────────────────────────────

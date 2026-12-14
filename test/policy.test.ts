@@ -1,6 +1,8 @@
 // The extension's access rules:  bun test test/policy.test.ts
 import { describe, expect, test } from "bun:test";
-import { ARM_MINUTES, DEFAULT_SETTINGS, FOREVER, IDEMPOTENT_CONTENT_OPS, KEY_RE, alwaysOnPatch, armUntil, covers, disconnectDisposition, genKey, hostOf, isArmed, isWrite, refusal, siteAllowed, type Settings } from "../extension/src/policy";
+import { Window } from "happy-dom";
+import { ARM_MINUTES, DEFAULT_SETTINGS, FOREVER, IDEMPOTENT_CONTENT_OPS, KEY_RE, alwaysOnPatch, armUntil, covers, disconnectDisposition, genKey, hostOf, isArmed, isMetadataHost, isPrivateHost, isWrite, refusal, siteAllowed, type Settings } from "../extension/src/policy";
+import { guardClick, guardPress } from "../extension/src/guard";
 import { needsGuard } from "../extension/src/risk";
 
 const NOW = 1_800_000_000_000;
@@ -166,6 +168,71 @@ describe("YOLO mode", () => {
     expect(refusal(yolo, "fetchBatch", { items: [] }, null)).toBeNull();
     expect(refusal(yolo, "openTab", { url: "about:blank" }, null)).toBeNull();
     expect(refusal(yolo, "openTab", {}, null)).toBeNull();
+  });
+  test("cloud metadata hosts are refused even in YOLO mode unless explicitly allowlisted", () => {
+    for (const host of ["169.254.169.254", "169.254.170.2", "metadata.google.internal", "fd00:ec2::254", "[fd00:ec2::254]"]) {
+      expect(isMetadataHost(host)).toBe(true);
+      expect(siteAllowed(yolo, host)).toBe(false);
+      expect(refusal(yolo, "fetch", {}, host)).toMatch(/metadata/i);
+      expect(refusal(yolo, "navigate", {}, host)).toMatch(/metadata/i);
+      expect(refusal(yolo, "requests", {}, host)).toMatch(/metadata/i);
+      expect(refusal(armed({ siteMode: "block" }), "fetch", {}, host, NOW)).toMatch(/metadata/i);
+    }
+    expect(refusal(yolo, "openTab", { url: "http://169.254.169.254/latest/meta-data/" }, null)).toMatch(/metadata/i);
+    expect(refusal(yolo, "openTab", { url: "http://metadata.google.internal/computeMetadata/v1/" }, null)).toMatch(/metadata/i);
+    expect(refusal(yolo, "fetch", {}, hostOf("http://[::ffff:169.254.169.254]/"))).toMatch(/metadata/i);
+    // Explicitly allowlisting a metadata host permits it.
+    const explicitYolo = { ...yolo, allow: ["169.254.169.254", "metadata.google.internal"] };
+    expect(siteAllowed(explicitYolo, "169.254.169.254")).toBe(true);
+    expect(refusal(explicitYolo, "fetch", {}, "169.254.169.254")).toBeNull();
+    expect(refusal(explicitYolo, "fetch", {}, "metadata.google.internal")).toBeNull();
+    // Private/loopback detection for SSRF redirect checks.
+    for (const h of ["localhost", "sub.localhost", "127.0.0.1", "127.1.2.3", "[::1]", "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.1", "169.254.169.254", "0.0.0.0", "[::ffff:7f00:1]"]) {
+      expect(isPrivateHost(h)).toBe(true);
+    }
+    for (const h of ["example.com", "8.8.8.8", "172.32.0.1", "192.169.0.1"]) {
+      expect(isPrivateHost(h)).toBe(false);
+    }
+  });
+});
+
+describe("guardPress external and payment form submit checks", () => {
+  const page = (html: string): Document => {
+    const win = new Window({ url: "https://shop.example/" });
+    win.document.write(`<body>${html}</body>`);
+    return win.document as unknown as Document;
+  };
+  test("Enter in a field catches external [form=id] submit buttons", () => {
+    const doc = page(`
+      <form id="danger-form"><input id="confirm-text" type="text"></form>
+      <button form="danger-form" type="submit">Delete account</button>
+    `);
+    const input = doc.querySelector("#confirm-text")!;
+    expect(() => guardPress(input, "Enter", false)).toThrow(/Delete account/);
+    expect(() => guardPress(input, "Enter", true)).not.toThrow();
+  });
+  test("submit button in a form with cc-* payment input is guarded even when labeled Continue", () => {
+    const doc = page(`
+      <form id="checkout">
+        <input id="card" autocomplete="cc-number">
+        <input id="zip" type="text">
+        <button id="go" type="submit">Continue</button>
+      </form>
+    `);
+    expect(() => guardPress(doc.querySelector("#zip")!, "Enter", false)).toThrow(/payment form/i);
+    expect(() => guardPress(doc.querySelector("#zip")!, "Enter", true)).not.toThrow();
+    expect(() => guardClick(doc.querySelector("#go")!, false)).toThrow(/payment form/i);
+    expect(() => guardClick(doc.querySelector("#go")!, true)).not.toThrow();
+  });
+  test("external [form=id] submit button linked to a payment form is also guarded", () => {
+    const doc = page(`
+      <form id="pay-form">
+        <input id="csc" autocomplete="cc-csc">
+      </form>
+      <button id="ext-submit" form="pay-form" type="submit">Continue</button>
+    `);
+    expect(() => guardPress(doc.querySelector("#csc")!, "Enter", false)).toThrow(/payment form/i);
+    expect(() => guardClick(doc.querySelector("#ext-submit")!, false)).toThrow(/payment form/i);
   });
 });
 

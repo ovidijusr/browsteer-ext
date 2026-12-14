@@ -65,8 +65,17 @@ describe("sites", () => {
     expect(siteOf("https://./")).toBe(null);
   });
   test("IPs, localhost and non-web addresses", () => {
-    expect(siteOf("http://127.0.0.1:8080/")).toBe("127.0.0.1");
-    expect(siteOf("http://localhost:3000/")).toBe("localhost");
+    expect(siteOf("http://127.0.0.1:8080/")).toBe("127.0.0.1:8080");
+    expect(siteOf("http://127.0.0.1/")).toBe("127.0.0.1");
+    expect(siteOf("http://localhost:3000/a")).toBe("localhost:3000");
+    expect(siteOf("http://localhost:11434/api")).toBe("localhost:11434");
+    expect(siteOf("http://localhost/")).toBe("localhost");
+    expect(siteOf("http://localhost:80/")).toBe("localhost");
+    expect(siteOf("http://[::1]:3000/")).toBe("[::1]:3000");
+    expect(siteOf("http://[::1]/")).toBe("[::1]");
+    expect(sameSite("http://localhost:3000/a", "http://localhost:11434/api")).toBe(false);
+    expect(sameSite("http://localhost:3000/a", "http://localhost:3000/b")).toBe(true);
+    expect(sameSite("http://127.0.0.1:8080/", "http://127.0.0.1:9000/")).toBe(false);
     expect(siteOf("chrome://settings")).toBe(null);
     expect(sameSite("about:blank", "about:blank")).toBe(false);
   });
@@ -179,6 +188,32 @@ describe("shared hosting is not one site", () => {
     expect(sameSite("https://a.ondigitalocean.app/", "https://b.ondigitalocean.app/")).toBe(false);
     expect(sameSite("https://proj-a.supabase.co/", "https://proj-b.supabase.co/")).toBe(false);
     expect(sameSite("https://acct-a.blob.core.windows.net/", "https://acct-b.blob.core.windows.net/")).toBe(false);
+    // Regional AWS / cloud tenant isolation & newly added multi-tenant / public suffixes.
+    expect(siteOf("https://attacker.execute-api.us-east-1.amazonaws.com/prod")).toBe("attacker.execute-api.us-east-1.amazonaws.com");
+    expect(siteOf("https://victim.execute-api.us-east-1.amazonaws.com/prod")).toBe("victim.execute-api.us-east-1.amazonaws.com");
+    expect(sameSite("https://attacker.execute-api.us-east-1.amazonaws.com/", "https://victim.execute-api.us-east-1.amazonaws.com/")).toBe(false);
+    expect(siteOf("https://a.lambda-url.us-east-1.on.aws/")).toBe("a.lambda-url.us-east-1.on.aws");
+    expect(siteOf("https://b.lambda-url.us-east-1.on.aws/")).toBe("b.lambda-url.us-east-1.on.aws");
+    expect(sameSite("https://a.lambda-url.us-east-1.on.aws/", "https://b.lambda-url.us-east-1.on.aws/")).toBe(false);
+    expect(sameSite("https://my-lb-1.us-east-1.elb.amazonaws.com/", "https://my-lb-2.us-east-1.elb.amazonaws.com/")).toBe(false);
+    expect(siteOf("https://app1.lovable.app/")).toBe("app1.lovable.app");
+    expect(sameSite("https://app1.lovable.app/", "https://app2.lovable.app/")).toBe(false);
+    expect(siteOf("https://app1.deno.dev/")).toBe("app1.deno.dev");
+    expect(sameSite("https://app1.deno.dev/", "https://app2.deno.dev/")).toBe(false);
+    expect(siteOf("https://sub.alice.eu.org/")).toBe("alice.eu.org");
+    expect(sameSite("https://alice.eu.org/", "https://bob.eu.org/")).toBe(false);
+    expect(sameSite("https://a.ltd.uk/", "https://b.ltd.uk/")).toBe(false);
+    expect(sameSite("https://a.plc.uk/", "https://b.plc.uk/")).toBe(false);
+    expect(sameSite("https://a.lg.jp/", "https://b.lg.jp/")).toBe(false);
+    expect(sameSite("https://a.uk.com/", "https://b.uk.com/")).toBe(false);
+    expect(sameSite("https://a.us.com/", "https://b.us.com/")).toBe(false);
+    expect(sameSite("https://a.adv.br/", "https://b.adv.br/")).toBe(false);
+    expect(sameSite("https://a.azurestaticapps.net/", "https://b.azurestaticapps.net/")).toBe(false);
+    expect(sameSite("https://a.replit.app/", "https://b.replit.app/")).toBe(false);
+    expect(sameSite("https://a.replit.dev/", "https://b.replit.dev/")).toBe(false);
+    expect(sameSite("https://a.render.com/", "https://b.render.com/")).toBe(false);
+    expect(sameSite("https://a.koyeb.app/", "https://b.koyeb.app/")).toBe(false);
+    expect(sameSite("https://a.streamlit.app/", "https://b.streamlit.app/")).toBe(false);
   });
   test("an unset token matches nothing, not even an empty string", () => {
     expect(tokenMatches("", "")).toBe(false);

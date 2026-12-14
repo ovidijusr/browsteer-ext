@@ -423,4 +423,16 @@ describe("MCP wire contract (bridge/mcp.ts)", () => {
     expect(byName.get("browser_requests")!.inputSchema!.properties!.limit!.maximum).toBe(200);
     expect(byName.get("browser_html")!.inputSchema!.properties!.offset!.minimum).toBe(0);
   });
+
+  test("Round 4 caps, honest ref wording, and <= 18.5 KB wire budget", () => {
+    const wireBytes = Buffer.byteLength(JSON.stringify({ tools }));
+    expect(wireBytes).toBeLessThanOrEqual(18_500);
+
+    expect(initResult.instructions).toContain("Refs stay stable for the life of the page; use snapshot:'diff' after actions.");
+    expect(initResult.instructions).not.toContain("until the next DOM change");
+
+    expect(byName.get("browser_fetch")!.inputSchema!.properties!.maxBytes!.maximum).toBe(100_000);
+    expect(byName.get("browser_html")!.inputSchema!.properties!.maxBytes!.maximum).toBe(100_000);
+    expect(byName.get("browser_fill")!.inputSchema!.properties!.snapshot).toBeDefined();
+  });
 });

@@ -6,9 +6,11 @@
 // background.ts now reports, which is what auto-pin and drift detection key off.
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { writeFileSafely } from "../bridge/security";
 
 const PORT = 8791 + Math.floor(Math.random() * 60);
 const KEY = "bst-test-hub1-0001";
@@ -1977,5 +1979,438 @@ describe("Round 3 hardening & single-RT", () => {
       expect(r.ok).toBe(true);
       expect(r.text).toBe("FROM_ORIGINAL");
     } finally { c.close(); b1.close(); try { bDup.close(); } catch {} await Bun.sleep(40); }
+  });
+});
+
+describe("Round 4 correctness, security & token efficiency", () => {
+  const KEY_R4A = "bst-r401-aaaa-1111";
+
+  async function openCtl() {
+    const c = new WebSocket(wsUrl());
+    const waits = new Map<string, (m: any) => void>();
+    let n = 0;
+    await waitOpen(c);
+    c.onmessage = (ev) => {
+      const m = JSON.parse(String(ev.data));
+      if (m.id && m.type !== "progress") { waits.get(m.id)?.(m); waits.delete(m.id); }
+    };
+    c.send(JSON.stringify({ type: "hello", role: "control", token: token() }));
+    await Bun.sleep(50);
+    const call = (op: string, params: Record<string, unknown> = {}) =>
+      new Promise<{ id: string; ok: boolean; text: string }>((res) => {
+        const id = `r4-${++n}`;
+        waits.set(id, res);
+        c.send(JSON.stringify({ id, op, params }));
+      });
+    return { c, call };
+  }
+
+  test("browser_form & browser_scan update docEpoch so subsequent fill/click sends the new epoch", async () => {
+    const seen: { op: string; params: any }[] = [];
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      seen.push({ op: req.op, params: req.params });
+      if (req.op === "snapshot") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { ...snapResult("https://a.example/p1", 10), epoch: "ep-1" } }));
+        return;
+      }
+      if (req.op === "navigate") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/p2", tabId: 10, ready: true } }));
+        return;
+      }
+      if (req.op === "form") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/p2", tabId: 10, count: 1, problems: 0, text: '[1] textbox "Email"', epoch: "ep-2" } }));
+        return;
+      }
+      if (req.op === "scan") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/p2", tabId: 10, count: 1, area: "viewport", tree: '[2] button "Submit" @10,20', epoch: "ep-3" } }));
+        return;
+      }
+      b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/p2", tabId: 10 } }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R4A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R4A });
+      await call("snapshot", {});
+      await call("navigate", { url: "https://a.example/p2" });
+
+      const formRes = await call("form", {});
+      expect(formRes.ok).toBe(true);
+      expect(formRes.text).toContain("Refs use the same page-lifetime numbering as snapshot.");
+      seen.length = 0;
+      await call("fill", { ref: 1, value: "user@a.example" });
+      expect(seen[0].params.expectEpoch).toBe("ep-2");
+
+      const scanRes = await call("scan", {});
+      expect(scanRes.ok).toBe(true);
+      expect(scanRes.text).toContain("Refs use the same page-lifetime numbering as snapshot");
+      seen.length = 0;
+      await call("click", { ref: 2, settle: 0 });
+      expect(seen[0].params.expectEpoch).toBe("ep-3");
+      expect(seen[0].params.settleMs).toBe(0);
+    } finally { c.close(); b.close(); await Bun.sleep(40); }
+  });
+
+  test("browser_memos and browser_*_filter are site-locked when siteLock is active", async () => {
+    // Seed DB with memos and filters across two sites directly via sqlite
+    const db = new Database(join(DB_DIR, "browsteer.db"));
+    const now = Date.now();
+    db.prepare(`INSERT OR REPLACE INTO memos (host, target, role, name, hits, created_at, last_hit) VALUES (?, ?, ?, ?, 3, ?, ?)`).run("app.a.example", "checkout", "button", "Checkout", now, now);
+    db.prepare(`INSERT OR REPLACE INTO memos (host, target, role, name, hits, created_at, last_hit) VALUES (?, ?, ?, ?, 5, ?, ?)`).run("bank.other.test", "transfer", "button", "Transfer", now, now);
+    db.close();
+
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      b.send(JSON.stringify({ id: req.id, ok: true, result: snapResult("https://app.a.example/shop", 15) }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R4A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      // Before locking to a.example, create a filter for bank.other.test (simulating pre-existing filter)
+      const seedFilter = await call("save_filter", { name: "other-site-filter", match: "bank.other.test/*", drop: [".ad"] });
+      expect(seedFilter.ok).toBe(true);
+
+      await call("pair", { key: KEY_R4A });
+      // Lock session to a.example
+      expect((await call("snapshot", {})).ok).toBe(true);
+
+      // browser_memos only shows a.example memos, never bank.other.test
+      const memos = await call("memos", {});
+      expect(memos.ok).toBe(true);
+      expect(memos.text).toContain("app.a.example");
+      expect(memos.text).not.toContain("bank.other.test");
+
+      // Clearing another host's memos is refused
+      const badClear = await call("memos", { clear: "bank.other.test" });
+      expect(badClear.ok).toBe(false);
+      expect(badClear.text).toContain("locked to a.example");
+
+      // browser_list_filters hides filters from bank.other.test
+      const sameSiteSave = await call("save_filter", { name: "a-filter", match: "app.a.example/*", drop: [".banner"] });
+      expect(sameSiteSave.ok).toBe(true);
+      const listRes = await call("list_filters", {});
+      expect(listRes.ok).toBe(true);
+      expect(listRes.text).toContain("a-filter");
+      expect(listRes.text).not.toContain("other-site-filter");
+
+      // Wildcard and cross-site filters are refused
+      expect((await call("save_filter", { name: "wild1", match: "*", drop: [".x"] })).ok).toBe(false);
+      expect((await call("save_filter", { name: "wild2", match: "*://*/*", drop: [".x"] })).ok).toBe(false);
+      expect((await call("save_filter", { name: "cross", match: "bank.other.test/*", drop: [".x"] })).ok).toBe(false);
+
+      // Deleting another site's filter is refused
+      const badDel = await call("delete_filter", { name: "other-site-filter" });
+      expect(badDel.ok).toBe(false);
+      expect(badDel.text).toContain("locked to a.example");
+    } finally { c.close(); b.close(); await Bun.sleep(40); }
+  });
+
+  test("single-URL browser_fetch forwards skipBinary:true, caps maxBytes <= 100_000, handles binarySkipped, and html caps maxBytes", async () => {
+    const seen: { op: string; params: any }[] = [];
+    let fetchMode: "text" | "binary" = "text";
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      seen.push({ op: req.op, params: req.params });
+      if (req.op === "fetch") {
+        if (fetchMode === "binary") {
+          b.send(JSON.stringify({ id: req.id, ok: true, result: { status: 200, contentType: "application/pdf", finalUrl: req.params.url, size: 524288, binarySkipped: true } }));
+        } else {
+          b.send(JSON.stringify({ id: req.id, ok: true, result: { status: 200, contentType: "text/plain", finalUrl: req.params.url, size: 5, bodyBase64: btoa("hello") } }));
+        }
+        return;
+      }
+      if (req.op === "html") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/", tabId: 5, offset: 0, returned: 4, total: 4, truncated: false, html: "<p/>" } }));
+        return;
+      }
+      if (req.op === "pick") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/", selector: ".item", matchCount: 3, tag: "li", text: "One" } }));
+        return;
+      }
+      if (req.op === "openTab") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { tabId: 77, url: "https://a.example/redirected", ready: false } }));
+        return;
+      }
+      b.send(JSON.stringify({ id: req.id, ok: true, result: snapResult("https://a.example/", 5) }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R4A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R4A });
+      await call("snapshot", {});
+
+      seen.length = 0;
+      const tRes = await call("fetch", { url: "https://a.example/data", maxBytes: 999_999 });
+      expect(tRes.ok).toBe(true);
+      expect(seen[0].params.skipBinary).toBe(true);
+      expect(seen[0].params.maxBytes).toBe(100_000);
+
+      fetchMode = "binary";
+      const bRes = await call("fetch", { url: "https://a.example/doc.pdf" });
+      expect(bRes.ok).toBe(false);
+      expect(bRes.text).toContain("Binary response");
+      expect(bRes.text).toContain("pass saveTo to save to disk");
+
+      // browser_html caps maxBytes at 100_000
+      seen.length = 0;
+      await call("html", { maxBytes: 500_000 });
+      expect(seen[0].params.maxBytes).toBe(100_000);
+
+      // browser_pick forwards hint
+      seen.length = 0;
+      await call("pick", { hint: "Click a product card" });
+      expect(seen[0].params.hint).toBe("Click a product card");
+
+      // browser_tab open records redirected URL and ready:false note
+      const tabRes = await call("tab", { action: "open", url: "https://a.example/start" });
+      expect(tabRes.ok).toBe(true);
+      expect(tabRes.text).toContain("https://a.example/redirected");
+      expect(tabRes.text).toContain("⚠ page still loading.");
+    } finally { c.close(); b.close(); await Bun.sleep(40); }
+  });
+
+  test("callExtension timeout sends { type: 'cancel', id } to extension", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "browsteer-timeout-"));
+    const port = 8860 + Math.floor(Math.random() * 40);
+    const child = Bun.spawn(["bun", "run", "bridge/hub.ts"], {
+      cwd: ROOT,
+      env: { ...process.env, BRIDGE_PORT: String(port), BROWSTEER_DB_DIR: tmpDir, BROWSTEER_CALL_TIMEOUT_MS: "250" },
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    let b: WebSocket | null = null;
+    let c: WebSocket | null = null;
+    try {
+      for (let i = 0; i < 40; i++) {
+        try { if ((await fetch(`http://127.0.0.1:${port}`)).ok) break; } catch { await Bun.sleep(50); }
+      }
+      const cancels: string[] = [];
+      let hungId: string | null = null;
+      b = new WebSocket(`ws://127.0.0.1:${port}`, { headers: { Origin: EXT_ORIGIN } } as any);
+      await waitOpen(b);
+      b.onmessage = (ev) => {
+        const req = JSON.parse(String(ev.data));
+        if (req.type === "cancel") { cancels.push(req.id); return; }
+        if (req.type) return;
+        hungId = req.id;
+        // Intentionally hang so hub timeout fires
+      };
+      b.send(JSON.stringify({ type: "register", key: "bst-timo-0001-aaaa", browser: "firefox", yolo: false }));
+      await Bun.sleep(60);
+
+      const tok = readFileSync(join(tmpDir, "token"), "utf8").trim();
+      c = new WebSocket(`ws://127.0.0.1:${port}`);
+      await waitOpen(c);
+      const waits = new Map<string, (m: any) => void>();
+      c.onmessage = (ev) => { const m = JSON.parse(String(ev.data)); if (m.id) { waits.get(m.id)?.(m); waits.delete(m.id); } };
+      c.send(JSON.stringify({ type: "hello", role: "control", token: tok }));
+      await Bun.sleep(60);
+      const askT = (id: string, op: string, params: Record<string, unknown> = {}) =>
+        new Promise<{ ok: boolean; text: string }>((res) => { waits.set(id, res); c!.send(JSON.stringify({ id, op, params })); });
+
+      expect((await askT("p1", "pair", { key: "bst-timo-0001-aaaa" })).ok).toBe(true);
+      const r = await askT("r1", "read", { ref: 1 });
+      expect(r.ok).toBe(false);
+      expect(r.text).toContain("timed out");
+      await Bun.sleep(50);
+      expect(hungId).not.toBe(null);
+      expect(cancels).toContain(hungId!);
+    } finally {
+      try { c?.close(); b?.close(); } catch {}
+      try { child.kill(); } catch {}
+      try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  test("writeFileSafely rejects symlink targets and writes regular files safely", () => {
+    const root = mkdtempSync(join(tmpdir(), "browsteer-wfs-"));
+    try {
+      const dl = join(root, "dl");
+      const outside = join(root, "outside");
+      mkdirSync(dl, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      const secret = join(outside, "secret.txt");
+      writeFileSync(secret, "KEEP_ME");
+
+      const okPath = writeFileSafely("hello.txt", Buffer.from("world"), dl);
+      expect(okPath).toBe(join(dl, "hello.txt"));
+      expect(readFileSync(okPath, "utf8")).toBe("world");
+
+      let linked = true;
+      try { symlinkSync(secret, join(dl, "sym.txt")); } catch { linked = false; }
+      if (linked) {
+        expect(() => writeFileSafely("sym.txt", Buffer.from("OVERWRITTEN"), dl)).toThrow();
+        expect(readFileSync(secret, "utf8")).toBe("KEEP_ME");
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("browsteer.db strips ?code= query strings from tab_url and redacts read/select values", async () => {
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      if (req.op === "select") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/cb?code=OAUTH_SECRET_XYZ#frag", tabId: 12, selected: "SecretOption" } }));
+        return;
+      }
+      if (req.op === "read") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/cb?code=OAUTH_SECRET_XYZ", tabId: 12, text: "PRIVATE_SSN_12345" } }));
+        return;
+      }
+      b.send(JSON.stringify({ id: req.id, ok: true, result: snapResult("https://a.example/cb?code=OAUTH_SECRET_XYZ#frag", 12) }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R4A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R4A });
+      await call("snapshot", {});
+      await call("select", { ref: 1, value: "SecretOption" });
+      await call("do", { steps: [{ read: 2 }], finalSnapshot: "none" });
+
+      const db = new Database(join(DB_DIR, "browsteer.db"), { readonly: true });
+      const rows = db.query<{ tab_url: string | null; tool: string; value: string | null; detail: string | null }, []>(
+        `SELECT tab_url, tool, value, detail FROM actions ORDER BY id DESC LIMIT 10`
+      ).all();
+      db.close();
+      const dump = JSON.stringify(rows);
+      expect(dump).not.toContain("OAUTH_SECRET_XYZ");
+      expect(dump).not.toContain("?code=");
+      expect(dump).not.toContain("SecretOption");
+      expect(dump).not.toContain("PRIVATE_SSN_12345");
+      expect(rows.some((r) => r.tab_url === "https://a.example/cb")).toBe(true);
+    } finally { c.close(); b.close(); await Bun.sleep(40); }
+  });
+
+  test("browser_do defaults finalSnapshot to 'diff' on same URL and embeds snapshotOpts on trailing batch (1 RT)", async () => {
+    const seen: { op: string; params: any }[] = [];
+    const baseTree = 'main\n  [1] textbox "Name"\n  [2] button "Save"\n  [3] link "Home"\n  [4] link "Docs"\n  [5] link "Blog"\n  [6] link "About"';
+    const nextTree = `${baseTree}\n  "Saved!"`;
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      seen.push({ op: req.op, params: req.params });
+      if (req.op === "snapshot") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { ...snapResult("https://a.example/form", 21), tree: baseTree, epoch: "ep-10" } }));
+        return;
+      }
+      if (req.op === "batch") {
+        b.send(JSON.stringify({
+          id: req.id, ok: true,
+          result: {
+            url: "https://a.example/form", tabId: 21,
+            results: req.params.steps.map((s: any) => ({ ok: true, op: s.op, summary: `${s.op} [${s.ref}]` })),
+            snapshot: { url: "https://a.example/form", tabId: 21, count: 6, tree: nextTree, epoch: "ep-11" },
+          },
+        }));
+        return;
+      }
+      b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/form", tabId: 21 } }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R4A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R4A });
+      // Prime lastSnap on https://a.example/form
+      expect((await call("snapshot", { interactiveOnly: true })).ok).toBe(true);
+      seen.length = 0;
+
+      // Omit finalSnapshot: should default to "diff", embed snapshotOpts on trailing batch, and do 1 RT!
+      const r = await call("do", {
+        steps: [{ fillForm: { "1": "Alice" } }],
+      });
+      expect(r.ok).toBe(true);
+      expect(seen.map((o) => o.op)).toEqual(["batch"]);
+      expect(seen[0].params.snapshotOpts).toBeDefined();
+      expect(seen[0].params.snapshotOpts.interactiveOnly).toBe(true);
+      expect(r.text).toContain("Δ");
+      expect(r.text).toContain('+ "Saved!"');
+
+      // Epoch was updated from embedded batch snapshot ("ep-11")
+      seen.length = 0;
+      await call("read", { ref: 1 });
+      expect(seen[0].params.expectEpoch).toBe("ep-11");
+    } finally { c.close(); b.close(); await Bun.sleep(40); }
+  });
+
+  test("register validates key format before TOFU origin binding, hintedRaw prints once, and find(act:'click') skips href", async () => {
+    // 1) TOFU: malformed register key must NOT bind extensions in config.json
+    const tmpDir = mkdtempSync(join(tmpdir(), "browsteer-tofu-"));
+    const port = 8905 + Math.floor(Math.random() * 40);
+    const child = Bun.spawn(["bun", "run", "bridge/hub.ts"], {
+      cwd: ROOT,
+      env: { ...process.env, BRIDGE_PORT: String(port), BROWSTEER_DB_DIR: tmpDir },
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    try {
+      for (let i = 0; i < 40; i++) {
+        try { if ((await fetch(`http://127.0.0.1:${port}`)).ok) break; } catch { await Bun.sleep(50); }
+      }
+      const badSock = new WebSocket(`ws://127.0.0.1:${port}`, { headers: { Origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } as any);
+      const reply = await knock(badSock, { type: "register", key: "bad-key" });
+      expect(reply.type).toBe("denied");
+      let cfg: any = {};
+      try { cfg = JSON.parse(readFileSync(join(tmpDir, "config.json"), "utf8")); } catch {}
+      expect(cfg.extensions ?? []).toEqual([]);
+    } finally {
+      try { child.kill(); } catch {}
+      try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+
+    // 2) hintedRaw prints "pass raw:true" at most once per session, and find(act:'click') skips href
+    const seen: string[] = [];
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      seen.push(req.op);
+      if (req.op === "snapshot") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { ...snapResult("https://a.example/", 31), collapsed: 5, tree: 'region\n  [1] link "Invoices"' } }));
+        return;
+      }
+      if (req.op === "click") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/invoices", tabId: 31, settled: { settledMs: 10, urlChanged: true, unloading: false, reacted: true } } }));
+        return;
+      }
+      b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/", tabId: 31 } }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R4A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R4A });
+      const s1 = await call("snapshot", {});
+      const s2 = await call("snapshot", {});
+      expect(s1.text).toContain("pass raw:true");
+      expect(s2.text).not.toContain("pass raw:true");
+
+      seen.length = 0;
+      const fRes = await call("find", { target: "Invoices", act: "click" });
+      expect(fRes.ok).toBe(true);
+      expect(seen).not.toContain("href");
+      expect(seen).toContain("click");
+    } finally { c.close(); b.close(); await Bun.sleep(40); }
   });
 });

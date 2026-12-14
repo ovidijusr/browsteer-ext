@@ -6,9 +6,11 @@ import { listingPage, searchResultsPage } from "./fixtures";
 import {
   snapshot, collectLinks, factorUrls, accessibleName, formReport,
   getRef, resolveRef, assignRef, docEpoch, isVisible, globToRegex, pickFilter,
+  isSensitiveField, checkRefIdentity,
   type Filter,
 } from "../extension/src/snapshot";
-import { scan, typeInto, editableIn } from "../extension/src/fallback";
+import { scan, typeInto, editableIn, clickAt } from "../extension/src/fallback";
+import { needsGuard } from "../extension/src/risk";
 
 const LISTING_URL = "https://suchen.mobile.de/fahrzeuge/details.html?id=453073528";
 const SEARCH_URL = "https://suchen.mobile.de/fahrzeuge/search.html?vc=Car&sb=p";
@@ -901,5 +903,262 @@ describe("R3-A: unified lifetime refs, WeakRef safety, docEpoch, perf & correctn
 
     const after = snapshot(doc, { interactiveOnly: true });
     expect(after.tree).toContain('clickable "21"');
+  });
+});
+
+describe("R4-A: NAME_IS_CONTENT controls, perf/CSSOM safety, redaction, SVG clickAt, scan dedupe & risk", () => {
+  test("full mode preserves clickable links inside headings without duplicating title text", () => {
+    const doc = docOf(
+      `<body><main>
+        <article><h3><a id="r1" href="https://example.com/1">Result A</a></h3><p>Summary A</p></article>
+        <article><h3><a id="r2" href="https://example.com/2">Result B</a></h3><p>Summary B</p></article>
+        <article><h3>Plain Heading</h3></article>
+      </main></body>`,
+      "https://example.com/search",
+    );
+    const full = snapshot(doc, { interactiveOnly: false });
+    expect(full.tree).toMatch(/\[\d+\] link "Result A"/);
+    expect(full.tree).toMatch(/\[\d+\] link "Result B"/);
+    expect(full.tree).toContain('heading "Plain Heading"');
+    // Title text should not be duplicated on both heading and its sole link child
+    expect(full.tree.split("Result A").length - 1).toBe(1);
+    expect(full.tree.split("Result B").length - 1).toBe(1);
+
+    const refA = Number(lines(full.tree).find((l) => l.includes('link "Result A"'))!.match(/\[(\d+)\]/)![1]);
+    expect(resolveRef(refA, doc)?.id).toBe("r1");
+  });
+
+  test("full mode descends into NAME_IS_CONTENT controls wrapping nested buttons (e.g. tab with Close button)", () => {
+    const doc = docOf(
+      `<body><div role="tablist"><div role="tab" id="t1">Tab 1 <button id="c1">Close</button></div></div></body>`,
+      "https://example.com/tabs",
+    );
+    const full = snapshot(doc, { interactiveOnly: false });
+    expect(full.tree).toMatch(/\[\d+\] tab /);
+    expect(full.tree).toMatch(/\[\d+\] button "Close"/);
+    const closeRef = Number(lines(full.tree).find((l) => l.includes('button "Close"'))!.match(/\[(\d+)\]/)![1]);
+    expect(resolveRef(closeRef, doc)?.id).toBe("c1");
+  });
+
+  test("typeInto redacts password and sensitive autocomplete field values while reporting stuck accurately", () => {
+    const doc = docOf(
+      `<body><form>
+        <input id="pw" type="password">
+        <input id="cc" autocomplete="billing cc-number">
+        <input id="otp" autocomplete="one-time-code">
+        <input id="plain" type="text">
+      </form></body>`,
+      "https://example.com/checkout",
+    );
+    const pw = doc.getElementById("pw") as HTMLInputElement;
+    const cc = doc.getElementById("cc") as HTMLInputElement;
+    const otp = doc.getElementById("otp") as HTMLInputElement;
+    const plain = doc.getElementById("plain") as HTMLInputElement;
+
+    expect(isSensitiveField(pw)).toBe(true);
+    expect(isSensitiveField(cc)).toBe(true);
+    expect(isSensitiveField(otp)).toBe(true);
+    expect(isSensitiveField(plain)).toBe(false);
+
+    const rPw = typeInto(pw, "s3cr3t-password!");
+    expect(rPw.stuck).toBe(true);
+    expect(rPw.value).toBe("[redacted]");
+    expect(pw.value).toBe("s3cr3t-password!");
+
+    const rCc = typeInto(cc, "4111222233334444");
+    expect(rCc.stuck).toBe(true);
+    expect(rCc.value).toBe("[redacted]");
+    expect(cc.value).toBe("4111222233334444");
+
+    const rPlain = typeInto(plain, "Ada Lovelace");
+    expect(rPlain.stuck).toBe(true);
+    expect(rPlain.value).toBe("Ada Lovelace");
+  });
+
+  test("clickAt works on SVG elements (standalone and inside buttons) without throwing", () => {
+    const doc = docOf(
+      `<body>
+        <svg id="standalone" width="24" height="24"><title>Star</title><path id="p1" d="M0 0h24v24H0z"/></svg>
+        <button id="icon-btn"><svg id="nested" width="24" height="24"><path id="p2" d="M0 0h24v24H0z"/></svg></button>
+      </body>`,
+      "https://example.com/svg",
+    );
+    const svg = doc.getElementById("standalone")!;
+    const path1 = doc.getElementById("p1")!;
+    const btn = doc.getElementById("icon-btn")!;
+    const path2 = doc.getElementById("p2")!;
+
+    let svgClicked = 0;
+    let svgMouseDown = 0;
+    svg.addEventListener("mousedown", () => svgMouseDown++);
+    svg.addEventListener("click", () => svgClicked++);
+
+    let btnClicked = 0;
+    btn.addEventListener("click", () => btnClicked++);
+
+    (doc as any).elementFromPoint = (x: number, y: number) => (x < 50 ? path1 : path2);
+
+    const res1 = clickAt(doc, 20, 20);
+    expect(res1.hit).toContain("path");
+    expect(svgMouseDown).toBe(1);
+    expect(svgClicked).toBe(1);
+
+    const res2 = clickAt(doc, 80, 20);
+    expect(res2.hit).toContain("path");
+    expect(btnClicked).toBe(1);
+  });
+
+  test("scan() deduplicates repeated elementFromPoint hits via seenHits", () => {
+    const doc = docOf(
+      `<body><main><button id="big">Big Button</button></main></body>`,
+      "https://example.com/scan-dedupe",
+    );
+    const win = doc.defaultView as any;
+    win.innerWidth = 200;
+    win.innerHeight = 200;
+    const big = doc.getElementById("big")!;
+    (big as any).getBoundingClientRect = () => ({ left: 0, top: 0, right: 200, bottom: 200, width: 200, height: 200 });
+
+    let efpCalls = 0;
+    (doc as any).elementFromPoint = () => {
+      efpCalls++;
+      return big;
+    };
+
+    let closestCalls = 0;
+    const origClosest = big.closest.bind(big);
+    (big as any).closest = (sel: string) => {
+      closestCalls++;
+      return origClosest(sel);
+    };
+
+    const r = scan(doc, { step: 20 });
+    expect(efpCalls).toBeGreaterThan(50); // 10x10 = 100 grid hits on the exact same element
+    expect(closestCalls).toBe(1);         // targetFor(hit) called only ONCE thanks to seenHits
+    expect(r.count).toBe(1);
+    expect(r.tree).toContain('button "Big Button"');
+  });
+
+  test(":not(:hover), :is(a, b):hover, and bare element hover selectors are handled safely without throwing or cross-doc leak", () => {
+    const doc1 = docOf(
+      `<body>
+        <style>
+          .skip:not(:hover) { cursor: pointer }
+          :is(.alpha, .beta):hover { cursor: pointer }
+          div:hover { cursor: pointer }
+          *:hover { cursor: pointer }
+        </style>
+        <div class="skip">NotHover</div>
+        <div class="alpha">Alpha</div>
+        <div class="beta">Beta</div>
+        <div class="plain">Plain</div>
+      </body>`,
+      "https://example.com/hover-safe",
+    );
+    const r1 = snapshot(doc1, { interactiveOnly: true });
+    expect(r1.tree).toContain('clickable "Alpha"');
+    expect(r1.tree).toContain('clickable "Beta"');
+    expect(r1.tree).not.toContain('clickable "NotHover"');
+    expect(r1.tree).not.toContain('clickable "Plain"');
+
+    // Hover rules from doc1 must NOT leak into doc2
+    const doc2 = docOf(`<body><div class="alpha">Doc2Alpha</div></body>`, "https://example.com/doc2");
+    const r2 = snapshot(doc2, { interactiveOnly: true });
+    expect(r2.tree).not.toContain("Doc2Alpha");
+
+    // Document-level hover rules must NOT apply inside an open ShadowRoot
+    const doc3 = docOf(
+      `<body><style>.shadow-item:hover { cursor: pointer }</style><x-host></x-host></body>`,
+      "https://example.com/shadow-hover",
+    );
+    const host = doc3.querySelector("x-host")!;
+    host.attachShadow({ mode: "open" }).innerHTML = `<div class="shadow-item">InsideShadow</div>`;
+    const r3 = snapshot(doc3, { interactiveOnly: true });
+    expect(r3.tree).not.toContain("InsideShadow");
+  });
+
+  test("prunes empty nameless structural wrappers and caps indentation at 6 levels", () => {
+    const doc = docOf(
+      `<body>
+        <section><article><ul></ul></article></section>
+        <section aria-label="NamedEmpty"></section>
+        <main>
+          <section><article><section><article><section><article><section><article>
+            <button>Deep</button>
+          </article></section></article></section></article></section></article></section>
+        </main>
+      </body>`,
+      "https://example.com/nesting",
+    );
+    const r = snapshot(doc);
+    // Empty nameless <section><article><ul></ul></article></section> is pruned
+    expect(r.tree).not.toContain("list");
+    // Named structural container survives
+    expect(r.tree).toContain('region "NamedEmpty"');
+    // Indentation is capped at 6 levels (12 leading spaces max)
+    const deepLine = lines(r.tree).find((l) => l.includes('button "Deep"'))!;
+    const leadingSpaces = deepLine.match(/^ */)![0].length;
+    expect(leadingSpaces).toBe(12);
+    for (const line of lines(r.tree)) {
+      expect(line.match(/^ */)![0].length).toBeLessThanOrEqual(12);
+    }
+  });
+
+  test("[hidden], visibility:collapse, and <body style='cursor:pointer'> are handled accurately in walk()", () => {
+    const doc = docOf(
+      `<body style="cursor:pointer">
+        <div id="direct">Plain direct child</div>
+        <div hidden><button>HiddenBtn</button><p>HiddenPara</p></div>
+        <div style="visibility:collapse"><button>CollapsedBtn</button></div>
+        <button>VisibleBtn</button>
+      </body>`,
+      "https://example.com/hidden-and-body-pointer",
+    );
+    const r = snapshot(doc);
+    expect(r.tree).toContain('button "VisibleBtn"');
+    expect(r.tree).not.toContain("HiddenBtn");
+    expect(r.tree).not.toContain("HiddenPara");
+    expect(r.tree).not.toContain("CollapsedBtn");
+    // <body style="cursor:pointer"> must NOT falsely tag direct children as clickable
+    expect(r.tree).not.toContain('clickable "Plain direct child"');
+    expect(r.count).toBe(1);
+  });
+
+  test("checkRefIdentity reports recycled-node role/name drift while allowing input value changes", () => {
+    const doc = docOf(
+      `<body><a id="a" href="/1">Row 1</a><input id="in" value="old"></body>`,
+      "https://example.com/virtual",
+    );
+    const s = snapshot(doc);
+    const a = doc.getElementById("a")!;
+    const inp = doc.getElementById("in") as HTMLInputElement;
+    const refA = Number(lines(s.tree).find((l) => l.includes('"Row 1"'))!.match(/\[(\d+)\]/)![1]);
+    const refIn = Number(lines(s.tree).find((l) => l.includes("textbox"))!.match(/\[(\d+)\]/)![1]);
+
+    expect(checkRefIdentity(refA, a, doc)).toBeNull();
+    a.textContent = "Row 99";
+    expect(checkRefIdentity(refA, a, doc)).toContain("Row 1");
+    expect(checkRefIdentity(refA, a, doc)).toContain("Row 99");
+
+    // Input value edits do not trigger false drift
+    inp.value = "new typed text";
+    expect(checkRefIdentity(refIn, inp, doc)).toBeNull();
+  });
+
+  test("RISK_RE guards expanded commitment verbs (accept, upgrade, renew, register, join, withdraw, authorize, transfer, unsubscribe)", () => {
+    for (const name of [
+      "Accept invitation",
+      "Upgrade plan",
+      "Renew subscription",
+      "Register now",
+      "Join team",
+      "Withdraw funds",
+      "Authorize access",
+      "Transfer balance",
+      "Unsubscribe",
+    ]) {
+      expect(needsGuard({ role: "button", name })).toBe(true);
+      expect(needsGuard({ role: "link", name })).toBe(true);
+    }
   });
 });

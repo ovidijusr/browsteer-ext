@@ -9,7 +9,7 @@
 import { ext } from "./ext";
 import {
   snapshot, collectLinks, formReport, getRef, docEpoch, clean, isVisible,
-  absoluteHref, accessibleName, roleOf, type Filter,
+  absoluteHref, accessibleName, roleOf, isSensitiveField, type Filter,
 } from "./snapshot";
 import { guardClick, guardPress } from "./guard";
 import {
@@ -113,7 +113,13 @@ function armSettleObserver(maxWaitMs = 2000, emitPing = true) {
           }, 30 - elapsed);
         }
       });
-      settleObserver.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+      settleObserver.observe(document, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ["disabled", "aria-disabled", "aria-expanded", "aria-selected", "aria-checked", "aria-busy", "hidden", "open", "class", "value"],
+        characterData: true,
+      });
     } catch {}
   }
   if (settleDisconnectTimer) clearTimeout(settleDisconnectTimer);
@@ -130,16 +136,39 @@ function about(el: Element): { role: string; name: string } {
   return { role: roleOf(el), name: accessibleName(el).slice(0, 80) };
 }
 
+function isDisabledEl(el: Element): boolean {
+  return (el as any).disabled === true || el.getAttribute("aria-disabled") === "true";
+}
+
+function checkedStateOf(el: Element): boolean | undefined {
+  if (el instanceof HTMLInputElement) return el.checked;
+  if (el instanceof HTMLLabelElement && el.control instanceof HTMLInputElement) return el.control.checked;
+  return undefined;
+}
+
 function doClick(ref: number, confirm = false, watchSettle = false, settleMs?: number) {
   const el = resolve(ref) as HTMLElement;
+  if (isDisabledEl(el)) throw new Error("Element is disabled");
   guardClick(el, confirm);
   el.scrollIntoView({ block: "center" });
-  if (settleMs !== 0) armSettleObserver(settleMs ?? 2000, watchSettle);
-  const before = mutations;
   const r = el.getBoundingClientRect();
   const x = r.left + r.width / 2, y = r.top + r.height / 2;
-  realClick(hitTarget(el, x, y), x, y);
-  return { url: location.href, mutations: before, pulse: true, el: about(el) };
+  const target = hitTarget(el, x, y);
+  if (target !== el) {
+    if (isDisabledEl(target)) throw new Error("Element is disabled");
+    guardClick(target, confirm);
+  }
+  if (settleMs !== 0) armSettleObserver(settleMs ?? 2000, watchSettle);
+  const before = mutations;
+  const prevActive = document.activeElement;
+  const prevElChecked = checkedStateOf(el);
+  const prevTargetChecked = target !== el ? checkedStateOf(target) : undefined;
+  realClick(target, x, y);
+  const idlChanged =
+    document.activeElement !== prevActive ||
+    (prevElChecked !== undefined && checkedStateOf(el) !== prevElChecked) ||
+    (target !== el && prevTargetChecked !== undefined && checkedStateOf(target) !== prevTargetChecked);
+  return { url: location.href, mutations: before, pulse: true, ...(idlChanged ? { idlChanged: true } : {}), el: about(el) };
 }
 
 // A real click lands on the innermost element under the pointer and bubbles up.
@@ -282,15 +311,15 @@ function doOptions(ref: number) {
 function doRead(ref: number) {
   const el = resolve(ref);
   let text = "";
-  if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
+  if (isSensitiveField(el)) {
+    // Never hand passwords, card numbers, CSCs or OTPs to the bridge.
+    text = "[redacted]";
+  } else if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
     // `value` is "on" either way — the state is what the caller is asking about.
     text = `${el.checked ? "checked" : "unchecked"}${el.value && el.value !== "on" ? ` (value ${el.value})` : ""}`;
   } else if (el instanceof HTMLSelectElement) {
     const opt = el.options[el.selectedIndex];
     text = opt ? `${clean(opt.text)}${opt.value ? ` (value ${opt.value})` : " (no value — placeholder)"}` : "";
-  } else if (el instanceof HTMLInputElement && el.type === "password") {
-    // Never hand a password to the bridge; whether it is filled in is enough to work with.
-    text = el.value ? `(password field, ${el.value.length} characters, hidden)` : "(password field, empty)";
   } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
     text = el.value;
   } else {
@@ -381,9 +410,23 @@ async function pageFetch(p: any) {
     // Objects handed to the page's fetch must live in the page compartment (cloneInto), else
     // "Permission denied to access property 'constructor'".
     const usePageFetch = Boolean(w.content?.fetch && w.cloneInto);
-    const res: Response = usePageFetch
-      ? await w.content.fetch(String(p.url), w.cloneInto(baseInit, window))
-      : await fetch(String(p.url), { ...baseInit, signal: ac.signal } as RequestInit);
+    let res: Response;
+    if (usePageFetch) {
+      const clonedInit = w.cloneInto(baseInit, window);
+      const PageAC = w.content?.AbortController ?? w.wrappedJSObject?.AbortController;
+      if (typeof PageAC === "function") {
+        try {
+          const pageAc = new PageAC();
+          ac.signal.addEventListener("abort", () => { try { pageAc.abort(); } catch {} }, { once: true });
+          clonedInit.signal = pageAc.signal;
+        } catch {}
+      } else {
+        try { clonedInit.signal = ac.signal; } catch {}
+      }
+      res = await w.content.fetch(String(p.url), clonedInit);
+    } else {
+      res = await fetch(String(p.url), { ...baseInit, signal: ac.signal } as RequestInit);
+    }
     if (ac.signal.aborted) {
       try { await res.body?.cancel(); } catch {}
       throw new Error("Cancelled");
@@ -398,22 +441,36 @@ async function pageFetch(p: any) {
     let bytes: Uint8Array;
     let truncated = false;
     if (usePageFetch) {
-      // Page-compartment ReadableStream/ArrayBuffer may not cross compartments cleanly in Firefox;
-      // fall back to text() if streaming fails.
+      // Page-compartment ReadableStream may fail across Firefox compartments; fall back to
+      // arrayBuffer() to keep binary bytes intact (never decode binary responses with res.text()).
       try {
         const r = await readStreamCapped(res, cap, ac.signal);
         bytes = r.bytes;
         truncated = r.truncated;
       } catch (e: any) {
         if (ac.signal.aborted) throw new Error("Cancelled");
-        const txt: string = await res.text();
-        if (ac.signal.aborted) throw new Error("Cancelled");
-        const enc = new TextEncoder().encode(txt);
-        if (enc.length > cap) {
-          bytes = enc.subarray(0, cap);
-          truncated = true;
-        } else {
-          bytes = enc;
+        try {
+          const ab = await res.arrayBuffer();
+          if (ac.signal.aborted) throw new Error("Cancelled");
+          const full = new Uint8Array(ab);
+          if (full.length > cap) {
+            bytes = full.subarray(0, cap);
+            truncated = true;
+          } else {
+            bytes = full;
+          }
+        } catch (abErr: any) {
+          if (ac.signal.aborted) throw new Error("Cancelled");
+          if (!TEXT_MIME_RE.test(contentType)) throw abErr;
+          const txt: string = await res.text();
+          if (ac.signal.aborted) throw new Error("Cancelled");
+          const enc = new TextEncoder().encode(txt);
+          if (enc.length > cap) {
+            bytes = enc.subarray(0, cap);
+            truncated = true;
+          } else {
+            bytes = enc;
+          }
         }
       }
     } else {
@@ -444,11 +501,26 @@ async function pageFetch(p: any) {
 function doHtml(ref: number | undefined, stripNoise = true, up = 0, offset = 0, maxBytes = 50_000) {
   let el = (ref != null ? resolve(ref) : document.documentElement) as HTMLElement;
   for (let i = 0; i < up && el.parentElement; i++) el = el.parentElement; // climb to a container
-  // Always a clone: a password a server pre-filled into the markup is blanked first.
+  // Always a clone: sensitive fields (passwords, card numbers, CSC, OTP) are redacted first.
   const clone = el.cloneNode(true) as HTMLElement;
   if (stripNoise) clone.querySelectorAll("script,style,noscript,svg,link,template,iframe").forEach((n) => n.remove());
-  const pw = clone.matches?.("input[type=password]") ? [clone] : Array.from(clone.querySelectorAll("input[type=password][value]"));
-  for (const n of pw) if (n.hasAttribute("value")) n.setAttribute("value", "••••");
+  const redactSensitive = (n: Element) => {
+    if (!isSensitiveField(n)) return;
+    if (n.hasAttribute("value")) n.setAttribute("value", "[redacted]");
+    if (n instanceof HTMLInputElement || n instanceof HTMLTextAreaElement) {
+      if (n.value) {
+        n.value = "[redacted]";
+        if (n instanceof HTMLInputElement && n.hasAttribute("value")) n.setAttribute("value", "[redacted]");
+      }
+    }
+    if (n.tagName !== "SELECT" && n.textContent) {
+      n.textContent = "[redacted]";
+    }
+  };
+  redactSensitive(clone);
+  for (const n of Array.from(clone.querySelectorAll("input, textarea, select, [autocomplete]"))) {
+    redactSensitive(n);
+  }
   const html = clone.outerHTML;
   const total = html.length;
   const slice = html.slice(offset, offset + maxBytes);
@@ -623,47 +695,99 @@ interface WaitForParams {
   _reqId?: string;
 }
 
-function collectShadowRoots(root: Document | ShadowRoot | Element, visibleOnly = false, out: ShadowRoot[] = []): ShadowRoot[] {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-  let node: Node | null = walker.nextNode();
-  while (node) {
-    const el = node as Element;
-    const sr = el.shadowRoot;
-    if (sr && (!visibleOnly || isVisible(el))) {
-      out.push(sr);
-      collectShadowRoots(sr, visibleOnly, out);
+const NON_VISUAL_TEXT_PARENTS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"]);
+
+function collectShadowRootsFrom(node: Node, out: Set<ShadowRoot>, onNew?: (sr: ShadowRoot) => void): void {
+  if (node.nodeType === Node.ELEMENT_NODE) {
+    const sr = (node as Element).shadowRoot;
+    if (sr && !out.has(sr)) {
+      out.add(sr);
+      onNew?.(sr);
+      collectShadowRootsFrom(sr, out, onNew);
     }
-    node = walker.nextNode();
   }
-  return out;
+  if (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.DOCUMENT_NODE && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) {
+    return;
+  }
+  if (node.nodeType === Node.ELEMENT_NODE && (node as Element).childElementCount === 0) return;
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+  let cur: Node | null = walker.nextNode();
+  while (cur) {
+    const sr = (cur as Element).shadowRoot;
+    if (sr && !out.has(sr)) {
+      out.add(sr);
+      onNew?.(sr);
+      collectShadowRootsFrom(sr, out, onNew);
+    }
+    cur = walker.nextNode();
+  }
 }
 
-function deepQuerySelector(root: Document | ShadowRoot | Element, selector: string): Element | null {
-  const direct = root.querySelector(selector);
+function queryInKnownShadows(selector: string, shadows: Set<ShadowRoot>): Element | null {
+  const direct = document.querySelector(selector);
   if (direct) return direct;
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-  let node: Node | null = walker.nextNode();
-  while (node) {
-    const sr = (node as Element).shadowRoot;
-    if (sr) {
-      const found = deepQuerySelector(sr, selector);
-      if (found) return found;
+  for (const sr of shadows) {
+    if (!sr.host.isConnected) {
+      shadows.delete(sr);
+      continue;
     }
-    node = walker.nextNode();
+    const found = sr.querySelector(selector);
+    if (found) return found;
   }
   return null;
 }
 
-function shadowVisibleText(sr: ShadowRoot): string {
-  let out = "";
-  for (const ch of Array.from(sr.childNodes)) {
-    if (ch.nodeType === Node.TEXT_NODE) {
-      out += ch.nodeValue ?? "";
-    } else if (ch instanceof Element && isVisible(ch)) {
-      out += (ch as HTMLElement).innerText ?? ch.textContent ?? "";
+function normSpace(s: string): string {
+  return s.replace(/\s+/g, " ");
+}
+
+function hasVisibleTextInRoot(root: Node, needle: string, normNeedle: string): boolean {
+  const raw = root.textContent ?? "";
+  if (!raw.includes(needle) && !normSpace(raw).includes(normNeedle)) return false;
+
+  // Fast path: match inside a single text node and check isVisible() on its parent element only.
+  const textWalker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let tNode: Node | null = textWalker.nextNode();
+  while (tNode) {
+    const val = tNode.nodeValue;
+    if (val) {
+      const parent = tNode.parentElement;
+      if (!parent || !NON_VISUAL_TEXT_PARENTS.has(parent.tagName)) {
+        if (val.includes(needle) || normSpace(val).includes(normNeedle)) {
+          if (!parent || isVisible(parent)) return true;
+        }
+      }
     }
+    tNode = textWalker.nextNode();
   }
-  return out;
+
+  // Fallback for text split across adjacent inline elements (e.g. <span>Order </span><b>done</b>):
+  // traverse visible subtrees without triggering a full-document innerText layout flush.
+  let acc = "";
+  const walker = document.createTreeWalker(
+    root,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+    {
+      acceptNode(n: Node): number {
+        if (n.nodeType === Node.ELEMENT_NODE) {
+          const el = n as Element;
+          if (NON_VISUAL_TEXT_PARENTS.has(el.tagName) || !isVisible(el)) return NodeFilter.FILTER_REJECT;
+          return NodeFilter.FILTER_SKIP;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    },
+  );
+  let cur: Node | null = walker.nextNode();
+  while (cur) {
+    const val = cur.nodeValue;
+    if (val) {
+      acc += val;
+      if (acc.includes(needle) || normSpace(acc).includes(normNeedle)) return true;
+    }
+    cur = walker.nextNode();
+  }
+  return false;
 }
 
 function doWaitFor(params: WaitForParams = {}) {
@@ -682,35 +806,42 @@ function doWaitFor(params: WaitForParams = {}) {
     return { matched: true, waitedMs: 0, url: location.href, title: document.title };
   }
 
+  const textNeedle = hasText ? params.text! : "";
+  const textNorm = hasText ? normSpace(textNeedle) : "";
+  const textGoneNeedle = hasTextGone ? params.textGone! : "";
+  const textGoneNorm = hasTextGone ? normSpace(textGoneNeedle) : "";
+
+  // Scan Shadow DOM roots ONCE at start; newly added roots are tracked incrementally from mutations.
+  const knownShadows = new Set<ShadowRoot>();
+  collectShadowRootsFrom(document, knownShadows);
+
+  const hasVisibleInDoc = (needle: string, normNeedle: string): boolean => {
+    const body = document.body;
+    if (body && hasVisibleTextInRoot(body, needle, normNeedle)) return true;
+    for (const sr of knownShadows) {
+      if (!sr.host.isConnected) {
+        knownShadows.delete(sr);
+        continue;
+      }
+      if (isVisible(sr.host) && hasVisibleTextInRoot(sr, needle, normNeedle)) return true;
+    }
+    return false;
+  };
+
   const unmet = (): string[] => {
     const pending: string[] = [];
-    // Pre-check zero-layout textContent before touching innerText so style/class
-    // mutations when the target text is absent never force layout reflow.
-    let rawText: string | null = null;
-    let innerText: string | null = null;
-    let visibleShadows: ShadowRoot[] | null = null;
-    const getRaw = () => (rawText ??= document.body?.textContent ?? "");
-    const getInner = () => (innerText ??= document.body?.innerText ?? "");
-    const getVisibleShadows = () => (visibleShadows ??= collectShadowRoots(document, true));
-    const hasVisibleInDoc = (needle: string): boolean => {
-      if (getRaw().includes(needle) && getInner().includes(needle)) return true;
-      for (const sr of getVisibleShadows()) {
-        if ((sr.textContent ?? "").includes(needle) && shadowVisibleText(sr).includes(needle)) return true;
-      }
-      return false;
-    };
-    if (hasText && !hasVisibleInDoc(params.text!)) {
+    if (hasText && !hasVisibleInDoc(textNeedle, textNorm)) {
       pending.push(`text "${params.text}"`);
     }
-    if (hasTextGone && hasVisibleInDoc(params.textGone!)) {
+    if (hasTextGone && hasVisibleInDoc(textGoneNeedle, textGoneNorm)) {
       pending.push(`textGone "${params.textGone}"`);
     }
-    if (hasSelector && !deepQuerySelector(document, params.selector!)) pending.push(`selector "${params.selector}"`);
-    if (hasSelectorGone && deepQuerySelector(document, params.selectorGone!)) pending.push(`selectorGone "${params.selectorGone}"`);
+    if (hasSelector && !queryInKnownShadows(params.selector!, knownShadows)) pending.push(`selector "${params.selector}"`);
+    if (hasSelectorGone && queryInKnownShadows(params.selectorGone!, knownShadows)) pending.push(`selectorGone "${params.selectorGone}"`);
     if (hasEnabled) {
       const el = typeof params.enabled === "number"
         ? getRef(params.enabled)
-        : deepQuerySelector(document, String(params.enabled));
+        : queryInKnownShadows(String(params.enabled), knownShadows);
       if (!el || !el.isConnected || (el as any).disabled === true || el.getAttribute("aria-disabled") === "true") {
         pending.push(`enabled ${typeof params.enabled === "number" ? `[${params.enabled}]` : `"${params.enabled}"`}`);
       }
@@ -730,7 +861,6 @@ function doWaitFor(params: WaitForParams = {}) {
     let timer: ReturnType<typeof setTimeout> | null = null;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let lastCheck = 0;
-    const observedShadows = new WeakSet<ShadowRoot>();
 
     const obsOpts: MutationObserverInit = {
       childList: true,
@@ -742,14 +872,9 @@ function doWaitFor(params: WaitForParams = {}) {
         : { attributeFilter: ["disabled", "aria-disabled", "class", "style", "hidden"] }),
     };
 
-    const attachShadows = () => {
+    const observeShadow = (sr: ShadowRoot) => {
       if (!observer) return;
-      for (const sr of collectShadowRoots(document)) {
-        if (!observedShadows.has(sr)) {
-          observedShadows.add(sr);
-          try { observer.observe(sr, obsOpts); } catch {}
-        }
-      }
+      try { observer.observe(sr, obsOpts); } catch {}
     };
 
     const cleanup = () => {
@@ -766,7 +891,6 @@ function doWaitFor(params: WaitForParams = {}) {
       lastCheck = Date.now();
       if (debounceTimer != null) { clearTimeout(debounceTimer); debounceTimer = null; }
       try {
-        attachShadows();
         if (unmet().length === 0) {
           done = true;
           cleanup();
@@ -779,8 +903,20 @@ function doWaitFor(params: WaitForParams = {}) {
       }
     };
 
-    const scheduleCheck = () => {
+    const scheduleCheck = (records: MutationRecord[]) => {
       if (done) return;
+      for (const rec of records) {
+        if (rec.type === "childList") {
+          for (const added of Array.from(rec.addedNodes)) {
+            collectShadowRootsFrom(added, knownShadows, observeShadow);
+          }
+          if (rec.removedNodes.length > 0 && knownShadows.size > 0) {
+            for (const sr of knownShadows) {
+              if (!sr.host.isConnected) knownShadows.delete(sr);
+            }
+          }
+        }
+      }
       const elapsed = Date.now() - lastCheck;
       if (elapsed >= 40) {
         check();
@@ -800,7 +936,7 @@ function doWaitFor(params: WaitForParams = {}) {
 
     observer = new MutationObserver(scheduleCheck);
     observer.observe(document.documentElement ?? document, obsOpts);
-    attachShadows();
+    for (const sr of knownShadows) observeShadow(sr);
     window.addEventListener("popstate", check);
     window.addEventListener("hashchange", check);
 
@@ -900,7 +1036,7 @@ function runBatchStep(step: BatchStep, op: string): BatchStepResult {
   }
 }
 
-function doBatch(params: { steps?: BatchStep[]; continueOnError?: boolean } = {}) {
+async function doBatch(params: { steps?: BatchStep[]; continueOnError?: boolean } = {}) {
   const steps = params?.steps;
   if (!Array.isArray(steps)) throw new Error("batch requires a steps array.");
   if (steps.length > 50) throw new Error(`batch accepts at most 50 steps (got ${steps.length}).`);
@@ -923,6 +1059,8 @@ function doBatch(params: { steps?: BatchStep[]; continueOnError?: boolean } = {}
         break;
       }
     }
+    // Yield a microtask between steps so React/Vue state flushes before subsequent read/click steps.
+    if (i + 1 < steps.length) await Promise.resolve();
     if (location.href !== startHref && i + 1 < steps.length) {
       navigated = true;
       stoppedAt = i + 2;
@@ -1000,7 +1138,17 @@ function handleOp(op: string, params: any): unknown {
 // Re-exported so the bundle keeps the symbol even if a future op needs it.
 void isVisible;
 
-const REF_EPOCH_OPS = new Set(["click", "fill", "select", "read", "options", "upload", "batch", "fillForm", "type", "href"]);
+const REF_EPOCH_OPS = new Set([
+  "click", "fill", "type", "select", "read", "options", "upload", "batch",
+  "press", "href", "links", "form", "scan", "html", "waitFor",
+]);
+
+function targetsRef(params: any): boolean {
+  if (!params || typeof params !== "object") return false;
+  if (params.ref != null || params.scope != null || typeof params.enabled === "number") return true;
+  if (Array.isArray(params.steps) && params.steps.some((s: any) => s?.ref != null || s?.fillForm)) return true;
+  return false;
+}
 
 ext.runtime.onMessage.addListener(
   (msg: any, _sender: unknown, sendResponse: (r: unknown) => void) => {
@@ -1027,7 +1175,12 @@ ext.runtime.onMessage.addListener(
       return false;
     }
     // Reject stale refs from a previous document epoch before touching the DOM.
-    if (REF_EPOCH_OPS.has(msg.op) && typeof msg.params?.expectEpoch === "string" && msg.params.expectEpoch.length > 0) {
+    if (
+      REF_EPOCH_OPS.has(msg.op) &&
+      typeof msg.params?.expectEpoch === "string" &&
+      msg.params.expectEpoch.length > 0 &&
+      targetsRef(msg.params)
+    ) {
       if (docEpoch(document) !== msg.params.expectEpoch) {
         sendResponse({ ok: false, error: "Stale ref from previous page (document changed). Re-snapshot first." });
         return false;
@@ -1043,7 +1196,7 @@ ext.runtime.onMessage.addListener(
         if (seen.length && result && typeof result === "object") (result as any)._dialogs = seen;
         sendResponse({ ok: true, result });
       })
-      .catch((e) => sendResponse({ ok: false, error: String(e?.message ?? e) }));
+      .catch((e) => sendResponse({ ok: false, error: String(e?.message ?? e), ...(e?.name === "TypeError" ? { errorName: "TypeError" } : {}) }));
     return true; // async response
   }
 );

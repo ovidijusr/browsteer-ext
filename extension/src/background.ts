@@ -8,7 +8,7 @@
 // except the pairing key (storage) — the link is simply re-established.
 import { ext, isFirefox } from "./ext";
 import { siteOf } from "./site";
-import { DEFAULT_SETTINGS, IDEMPOTENT_CONTENT_OPS, alwaysOnPatch, armUntil, covers, disconnectDisposition, KEY_RE, genKey, hostOf, isArmed, refusal, siteAllowed, type Settings } from "./policy";
+import { DEFAULT_SETTINGS, IDEMPOTENT_CONTENT_OPS, alwaysOnPatch, armUntil, covers, disconnectDisposition, KEY_RE, genKey, hostOf, isArmed, isExplicitlyAllowlisted, isPrivateHost, refusal, siteAllowed, type Settings } from "./policy";
 import type { JevState } from "./keyview";
 import { REPLY, hubMessage, readTargeting } from "./targeting";
 
@@ -58,11 +58,24 @@ function askHub(msg: Record<string, unknown>, replyType = "jev", ms = 1500): Pro
   if (ws?.readyState !== WebSocket.OPEN) return Promise.resolve(null);
   if (replyType === "jev") jevAsked = Date.now();
   ws.send(JSON.stringify(msg));
-  return new Promise((done) => {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (val: any) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const cur = hubWaiters.get(replyType);
+      if (cur) {
+        const idx = cur.indexOf(done);
+        if (idx !== -1) cur.splice(idx, 1);
+        if (cur.length === 0) hubWaiters.delete(replyType);
+      }
+      resolve(val);
+    };
     const list = hubWaiters.get(replyType) ?? [];
     list.push(done);
     hubWaiters.set(replyType, list);
-    setTimeout(() => done(null), ms);
+    const timer = setTimeout(() => done(null), ms);
   });
 }
 const askJev = (msg: Record<string, unknown>) => askHub(msg);
@@ -167,9 +180,35 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 const INFLIGHT_STALE_MS = 15_000;
 const inflightByTab = new Map<number, Map<string, number>>();
 const idleWaiters = new Map<number, Set<(closed?: boolean) => void>>();
-type TabReadyEvent = { kind: "contentReady" | "loading" | "complete" | "removed"; url?: string };
+type TabReadyEvent = { kind: "contentReady" | "loading" | "complete" | "removed"; url?: string; ts?: number };
 const readyWaiters = new Map<number, Set<(ev: TabReadyEvent) => void>>();
 const mutationWaiters = new Map<number, Set<() => void>>();
+
+const SENSITIVE_QUERY_KEY_RE = /^(?:.*[_-])?(?:token|code|key|secret|password|auth|session|jwt|access_token)$/i;
+function sanitizeReqUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    u.hash = "";
+    u.username = "";
+    u.password = "";
+    if (u.search) {
+      const parts: string[] = [];
+      let changed = false;
+      for (const [k, v] of u.searchParams.entries()) {
+        if (SENSITIVE_QUERY_KEY_RE.test(k)) {
+          parts.push(`${encodeURIComponent(k)}=[redacted]`);
+          changed = true;
+        } else {
+          parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+        }
+      }
+      if (changed) return `${u.origin}${u.pathname}?${parts.join("&")}`;
+    }
+    return u.href;
+  } catch {
+    return raw.split("#")[0];
+  }
+}
 
 function pruneInflight(tabId: number, now = Date.now()): Map<string, number> | undefined {
   const map = inflightByTab.get(tabId);
@@ -199,6 +238,8 @@ function finishInflight(tabId: number, requestId: string) {
 }
 
 function waitNetworkIdle(tabId: number, idleMs: number, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  // Ignore long-lived/SSE/long-poll requests older than max(idleMs * 3, 5000).
+  const staleMs = Math.max(idleMs * 3, 5000);
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new Error("Cancelled")); return; }
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -230,13 +271,20 @@ function waitNetworkIdle(tabId: number, idleMs: number, timeoutMs: number, signa
       }
       const now = Date.now();
       const map = pruneInflight(tabId, now);
-      const count = map?.size ?? 0;
-      if (count > 0 && map) {
+      let activeCount = 0;
+      let oldest = now;
+      if (map) {
+        for (const ts of map.values()) {
+          if (now - ts <= staleMs) {
+            activeCount++;
+            if (ts < oldest) oldest = ts;
+          }
+        }
+      }
+      if (activeCount > 0) {
         if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
         if (!staleTimer) {
-          let oldest = now;
-          for (const ts of map.values()) if (ts < oldest) oldest = ts;
-          const wait = Math.max(50, oldest + INFLIGHT_STALE_MS - now + 10);
+          const wait = Math.max(50, oldest + staleMs - now + 10);
           staleTimer = setTimeout(() => { staleTimer = null; check(); }, wait);
         }
       } else {
@@ -261,7 +309,8 @@ function waitNetworkIdle(tabId: number, idleMs: number, timeoutMs: number, signa
 function notifyTabEvent(tabId: number, ev: TabReadyEvent) {
   const waiters = readyWaiters.get(tabId);
   if (!waiters) return;
-  for (const fn of [...waiters]) fn(ev);
+  const stamped = ev.ts !== undefined ? ev : { ...ev, ts: Date.now() };
+  for (const fn of [...waiters]) fn(stamped);
 }
 
 function markTabReady(tabId: number, url?: string) {
@@ -324,14 +373,18 @@ function sameHostPath(a: string | undefined, b: string | undefined): boolean {
 
 function waitNavigationReady(tabId: number, targetUrl: string, prevUrl: string, timeoutMs = 8000, signal?: AbortSignal): Promise<boolean> {
   const ignoreBlank = Boolean(targetUrl && targetUrl !== "about:blank");
+  const navStart = Date.now();
+  const sameUrlReload = Boolean(prevUrl && targetUrl === prevUrl && !targetUrl.includes("#"));
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new Error("Cancelled")); return; }
     let done = false;
     let sawLoading = false;
+    let reloadCheckTimer: ReturnType<typeof setTimeout> | null = null;
     const prevNorm = normalizeNoHash(prevUrl);
     const cleanup = () => {
       done = true;
       clearTimeout(timer);
+      if (reloadCheckTimer) { clearTimeout(reloadCheckTimer); reloadCheckTimer = null; }
       signal?.removeEventListener("abort", onAbort);
       const set = readyWaiters.get(tabId);
       if (set) {
@@ -354,7 +407,11 @@ function waitNavigationReady(tabId: number, targetUrl: string, prevUrl: string, 
       if (ev.kind === "loading") { sawLoading = true; return; }
       if (ev.kind === "contentReady") {
         if (ignoreBlank && (!ev.url || ev.url === "about:blank")) return;
-        if (sawLoading || (sameHostPath(ev.url, targetUrl) && normalizeNoHash(ev.url ?? "") !== prevNorm)) {
+        if (
+          sawLoading ||
+          (sameHostPath(ev.url, targetUrl) && normalizeNoHash(ev.url ?? "") !== prevNorm) ||
+          (sameUrlReload && (ev.ts ?? Date.now()) >= navStart)
+        ) {
           finish(true);
         }
         return;
@@ -365,6 +422,16 @@ function waitNavigationReady(tabId: number, targetUrl: string, prevUrl: string, 
       }
     };
     const timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
+    if (sameUrlReload) {
+      reloadCheckTimer = setTimeout(() => {
+        reloadCheckTimer = null;
+        if (done) return;
+        ext.tabs.get(tabId).then((t) => {
+          if (done) return;
+          if (t?.status === "complete") finish(true);
+        }).catch(() => {});
+      }, Math.min(150, Math.max(0, timeoutMs)));
+    }
     signal?.addEventListener("abort", onAbort, { once: true });
     let set = readyWaiters.get(tabId);
     if (!set) { set = new Set(); readyWaiters.set(tabId, set); }
@@ -414,10 +481,19 @@ try {
       const reqHost = hostOf(d.url);
       if (!siteAllowed(settings, reqHost) || refusal(settings, "requests", {}, reqHost)) return;
       const tabUrl = tabUrlById.get(d.tabId);
-      if (tabUrl && !siteAllowed(settings, hostOf(tabUrl))) return;
+      // Fail closed: never record requests from a tab whose URL is unknown or disallowed.
+      if (!tabUrl || !siteAllowed(settings, hostOf(tabUrl))) return;
       const docUrl = typeof d.documentUrl === "string" ? d.documentUrl : typeof d.initiator === "string" ? d.initiator : undefined;
       if (docUrl && hostOf(docUrl) && !siteAllowed(settings, hostOf(docUrl))) return;
-      const e: ReqEntry = { id: d.requestId, tabId: d.tabId, ts: d.timeStamp, method: d.method, url: d.url, type: d.type, ...(tabUrl ? { tabUrl } : {}) };
+      const e: ReqEntry = {
+        id: d.requestId,
+        tabId: d.tabId,
+        ts: d.timeStamp,
+        method: d.method,
+        url: sanitizeReqUrl(String(d.url)),
+        type: d.type,
+        tabUrl: sanitizeReqUrl(tabUrl),
+      };
       reqLog.push(e); reqById.set(e.id, e);
       while (reqLog.length > REQ_MAX) { const old = reqLog.shift(); if (old) reqById.delete(old.id); }
     },
@@ -487,7 +563,7 @@ interface SettleOutcome {
 }
 
 interface SettleTracker {
-  awaitSettled(clickUrl: string): Promise<SettleOutcome>;
+  awaitSettled(clickUrl: string, initialReacted?: boolean): Promise<SettleOutcome>;
   cancel(): void;
 }
 
@@ -585,12 +661,13 @@ function startSettleTracker(tabId: number, startUrl: string, maxMs: number, sign
 
   return {
     cancel: detach,
-    async awaitSettled(clickUrl: string): Promise<SettleOutcome> {
+    async awaitSettled(clickUrl: string, initialReacted = false): Promise<SettleOutcome> {
       if (signal?.aborted) {
         detach();
         throw new Error("Cancelled");
       }
       const t0 = Date.now();
+      if (initialReacted) reacted = true;
       if (clickUrl && clickUrl !== startUrl) {
         url = clickUrl;
         reacted = true;
@@ -723,21 +800,62 @@ async function followSafely<T>(
       catch (e: any) { throw new Error(`The address redirects to ${url}, which was not requested: ${String(e?.message ?? e)}`); }
     }
     let next: { url: string; status: number } | null = null;
+    let resolveNext: ((v: { url: string; status: number }) => void) | null = null;
+    const nextPromise = new Promise<{ url: string; status: number }>((res) => { resolveNext = res; });
     const seen = (d: any) => {
       if (filterTabId !== undefined && d.tabId !== filterTabId) return;
       if (noHash(d.url) !== noHash(url) || d.statusCode < 300 || d.statusCode >= 400) return;
       const loc = (d.responseHeaders ?? []).find((h: any) => h.name.toLowerCase() === "location")?.value;
-      if (loc) try { next = { url: new URL(loc, d.url).href, status: d.statusCode }; } catch {}
+      if (loc) {
+        try {
+          const parsed = { url: new URL(loc, d.url).href, status: d.statusCode };
+          next = parsed;
+          resolveNext?.(parsed);
+        } catch {}
+      }
     };
     ext.webRequest.onHeadersReceived.addListener(seen, { urls: ["<all_urls>"] }, ["responseHeaders"]);
     try {
       return await run(url, { method, headers, body });
     } catch (e: any) {
       if (signal?.aborted) throw new Error("Cancelled");
-      // The observer's event can arrive a moment after the request is rejected.
-      for (let i = 0; i < 4 && !next; i++) await sleepAbortable(15, signal);
+      // The observer's event can arrive a moment after fetch(redirect: "error") rejects with TypeError.
+      // Never sleep on AbortError or non-TypeError failures; resolve immediately when the redirect header arrives.
+      const isTypeErr = (e instanceof TypeError || e?.name === "TypeError") && e?.name !== "AbortError";
+      if (!next && isTypeErr) {
+        await new Promise<void>((res, rej) => {
+          let settled = false;
+          const finish = (err?: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", onAbort);
+            if (err) rej(err);
+            else res();
+          };
+          const onAbort = () => finish(new Error("Cancelled"));
+          const timer = setTimeout(() => finish(), 30);
+          signal?.addEventListener("abort", onAbort, { once: true });
+          nextPromise.then(() => finish());
+        });
+      }
       if (!next) throw new Error(`The request to ${url} failed (${String(e?.message ?? e)}).`);
       const hopNext = next as { url: string; status: number };
+      const prevHost = hostOf(url);
+      const nextHost = hostOf(hopNext.url);
+      // Prevent public-site open-redirect -> LAN/loopback/link-local SSRF unless explicitly allowlisted.
+      if (prevHost && !isPrivateHost(prevHost) && nextHost && isPrivateHost(nextHost) && !isExplicitlyAllowlisted(settings, nextHost)) {
+        throw new Error(`Refused redirect from public host ${prevHost} to private/local address ${nextHost}`);
+      }
+      let crossOrigin = true;
+      try {
+        crossOrigin = new URL(hopNext.url).origin !== new URL(url).origin;
+      } catch {
+        crossOrigin = true;
+      }
+      if (crossOrigin && (hopNext.status === 307 || hopNext.status === 308) && body !== undefined) {
+        throw new Error("Refused cross-origin 307/308 redirect with request body");
+      }
       // On 301/302/303 downgrade POST to GET (and on 303 downgrade any non-GET/HEAD),
       // dropping body and content-type/content-length.
       if (
@@ -755,16 +873,12 @@ async function followSafely<T>(
       }
       // On any cross-origin redirect, keep only CORS-safelisted headers (stripping
       // authorization, cookie, x-api-key, x-csrf-token, proxy-authorization, etc.).
-      try {
-        if (new URL(hopNext.url).origin !== new URL(url).origin) {
-          const cleaned: Record<string, string> = {};
-          for (const [k, v] of Object.entries(headers)) {
-            if (REDIRECT_SAFE_HEADERS.has(k.toLowerCase())) cleaned[k] = v;
-          }
-          headers = cleaned;
+      if (crossOrigin) {
+        const cleaned: Record<string, string> = {};
+        for (const [k, v] of Object.entries(headers)) {
+          if (REDIRECT_SAFE_HEADERS.has(k.toLowerCase())) cleaned[k] = v;
         }
-      } catch {
-        headers = {};
+        headers = cleaned;
       }
       url = hopNext.url;
     } finally {
@@ -898,7 +1012,7 @@ let attempt = 0;
 let pingTimer: ReturnType<typeof setInterval> | null = null;
 
 const SETTLE_OPS = new Set(["click", "press", "select"]);
-const SNAPSHOT_ATTACH_OPS = new Set(["click", "press", "select", "upload"]);
+const SNAPSHOT_ATTACH_OPS = new Set(["click", "press", "select", "upload", "batch", "fill", "type"]);
 
 function connect() {
   log("connecting to", BRIDGE_URL);
@@ -1057,10 +1171,10 @@ function connect() {
           if (!siteAllowed(settings, reqHost) || refusal(settings, "requests", {}, reqHost)) return false;
           if (locked && siteOf(e.url) !== lockSite) return false;
           const tUrl = e.tabUrl ?? openTabUrls.get(e.tabId) ?? tabUrlById.get(e.tabId);
-          if (tUrl) {
-            if (!siteAllowed(settings, hostOf(tUrl))) return false;
-            if (locked && siteOf(tUrl) !== lockSite) return false;
-          }
+          // Fail closed: exclude entries whose originating tab URL is unknown or disallowed.
+          if (!tUrl) return false;
+          if (!siteAllowed(settings, hostOf(tUrl))) return false;
+          if (locked && siteOf(tUrl) !== lockSite) return false;
           return true;
         });
         if (p.tabId != null) list = list.filter((e) => e.tabId === p.tabId);
@@ -1183,14 +1297,26 @@ function connect() {
       let tabUrl = ""; try { tabUrl = (await ext.tabs.get(tabId)).url ?? ""; } catch {}
       if (req.op === "navigate") {
         const destUrl = String(req.params?.url ?? "");
-        // Allow navigating BACK to the session's lockSite even if tabUrl drifted off-site from a prior click.
+        // Allow navigating BACK to the session's lockSite even if an allowed tab drifted off-site.
+        // Never skip gate(hostOf(tabUrl)) — a blocked or disallowed tab can never be hijacked.
         const goingHome = Boolean(lockSite && !settings.yolo && siteOf(destUrl) === lockSite);
-        if (hostOf(tabUrl) && !goingHome) { gate(hostOf(tabUrl)); sameSession(tabUrl, "this tab"); }
+        if (hostOf(tabUrl)) {
+          gate(hostOf(tabUrl));
+          if (!goingHome) sameSession(tabUrl, "this tab");
+        }
         gate(requireHttpHost(destUrl));
         sameSession(destUrl, "that address");
         const shouldWait = req.params?.wait !== false;
         const waitMs = Math.min(Math.max(100, Number(req.params?.timeoutMs ?? 8000) || 8000), 30_000);
-        // Only skip waitNavigationReady for hash-only changes; same URL actually triggers a reload.
+        // Exact same URL with #hash is a browser no-op — return immediately instead of hanging waitNavigationReady.
+        const sameHashNoop = Boolean(tabUrl && destUrl === tabUrl && destUrl.includes("#"));
+        if (sameHashNoop) {
+          checkFinalUrl(destUrl);
+          const sn = req.params?.snapshotOpts ? await runSnapshotIfRequested(tabId, req.params.snapshotOpts) : undefined;
+          sendReply({ id: req.id, ok: true, result: { url: destUrl, tabId, ...(shouldWait ? { ready: true } : {}), ...(sn !== undefined ? { snapshot: sn } : {}) } });
+          return;
+        }
+        // Only skip waitNavigationReady for hash-only changes; same URL without #hash triggers a reload.
         const hashOnly = Boolean(tabUrl && normalizeNoHash(destUrl) === normalizeNoHash(tabUrl) && destUrl !== tabUrl);
         if (hashOnly) {
           await ext.tabs.update(tabId, { url: destUrl });
@@ -1302,6 +1428,7 @@ function connect() {
               const resp: any = await new Promise((resolve, reject) => {
                 if (signal.aborted) { reject(new Error("Cancelled")); return; }
                 let settled = false;
+                let probeSeq = 0;
                 const cleanup = () => {
                   signal.removeEventListener("abort", onAbort);
                   ext.tabs.onUpdated.removeListener(onUpd);
@@ -1319,9 +1446,10 @@ function connect() {
                     return;
                   }
                   if (!hasUrlCond || !info.url.includes(String(p.urlIncludes))) return;
+                  const probeId = reqId ? `${reqId}:probe:${++probeSeq}` : undefined;
                   ext.tabs.sendMessage(tabId, {
                     op: "waitFor",
-                    params: { ...p, _reqId: reqId, expectHost: hostOf(info.url), timeoutMs: 150 },
+                    params: { ...p, ...(probeId ? { _reqId: probeId } : {}), expectHost: hostOf(info.url), timeoutMs: 150 },
                   }).then((r: any) => { if (r?.ok) ok(r); }).catch(() => {});
                 };
                 signal.addEventListener("abort", onAbort, { once: true });
@@ -1404,7 +1532,10 @@ function connect() {
             checkHop,
             async (u, r) => {
               const res: any = await relay({ ...req.params, url: u, method: r.method, headers: r.headers, body: r.body, followRedirects: false });
-              if (!res?.ok) throw new Error(res?.error ?? "request failed");
+              if (!res?.ok) {
+                const msg = res?.error ?? "request failed";
+                throw res?.errorName === "TypeError" ? new TypeError(msg) : new Error(msg);
+              }
               return res;
             },
             tabId,
@@ -1467,7 +1598,8 @@ function connect() {
       if (wantSettle && settleTracker) {
         if (resp?.ok && resp.result && typeof resp.result === "object") {
           const clickUrl = typeof resp.result.url === "string" ? resp.result.url : tabUrl;
-          const settled = await settleTracker.awaitSettled(clickUrl);
+          const idlChanged = resp.result.idlChanged === true;
+          const settled = await settleTracker.awaitSettled(clickUrl, idlChanged);
           resp.result.url = settled.url;
           resp.result.settled = {
             settledMs: settled.settledMs,

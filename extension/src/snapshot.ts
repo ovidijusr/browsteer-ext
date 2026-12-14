@@ -39,6 +39,7 @@ interface DocRefState {
   next: number;
   elToRef: WeakMap<Element, number>;
   refToEl: Map<number, RefSlot>;
+  refMeta: Map<number, { role: string; name: string }>;
 }
 
 const docRefs = new WeakMap<Document, DocRefState>();
@@ -61,7 +62,10 @@ function pruneRefs(state: DocRefState): void {
   if (state.refToEl.size > 5000) {
     for (const [id, slot] of state.refToEl) {
       const el = unwrapRef(slot);
-      if (!el || !el.isConnected) state.refToEl.delete(id);
+      if (!el || !el.isConnected) {
+        state.refToEl.delete(id);
+        state.refMeta.delete(id);
+      }
     }
   }
 }
@@ -69,7 +73,7 @@ function pruneRefs(state: DocRefState): void {
 function ensureDocState(doc: Document): DocRefState {
   let state = docRefs.get(doc);
   if (!state) {
-    state = { epoch: makeEpoch(), next: 1, elToRef: new WeakMap(), refToEl: new Map() };
+    state = { epoch: makeEpoch(), next: 1, elToRef: new WeakMap(), refToEl: new Map(), refMeta: new Map() };
     docRefs.set(doc, state);
   }
   return state;
@@ -117,6 +121,7 @@ export function resolveRef(ref: number, doc?: Document): Element | null {
   const el = unwrapRef(slot);
   if (!el || !el.isConnected) {
     state.refToEl.delete(ref);
+    state.refMeta.delete(ref);
     return null;
   }
   return el;
@@ -124,6 +129,31 @@ export function resolveRef(ref: number, doc?: Document): Element | null {
 
 export function getRef(ref: number, doc?: Document): Element | undefined {
   return resolveRef(ref, doc) ?? undefined;
+}
+
+/** Check whether a previously emitted ref's element has drifted in role or name
+ *  (e.g., DOM node recycled in a virtualized list). Returns a human-readable
+ *  drift message, or `null` if unchanged / not tracked. Non-breaking for inputs
+ *  whose value or label changes during editing. */
+export function checkRefIdentity(ref: number, el: Element, doc?: Document): string | null {
+  const targetDoc = doc ?? el.ownerDocument ?? getActiveDoc();
+  if (!targetDoc) return null;
+  const state = docRefs.get(targetDoc);
+  const prev = state?.refMeta.get(ref);
+  if (!prev) return null;
+  const curRole = roleOf(el);
+  if (prev.role && prev.role !== "clickable" && curRole && curRole !== prev.role) {
+    return `ref [${ref}] role changed from ${prev.role} to ${curRole}`;
+  }
+  const tag = el.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return null;
+  if (prev.name) {
+    const curName = accessibleName(el) || (prev.role === "clickable" ? pointerName(el) : "");
+    if (curName && curName !== prev.name) {
+      return `ref [${ref}] name changed from ${JSON.stringify(prev.name)} to ${JSON.stringify(curName)}`;
+    }
+  }
+  return null;
 }
 
 // ── Roles ────────────────────────────────────────────────────────────────────
@@ -297,7 +327,7 @@ function cssEscape(s: string): string {
 // ── State (compact) ──────────────────────────────────────────────────────────
 const SENSITIVE_AUTOCOMPLETE = /(?:^|\s)(?:cc-number|cc-csc|cc-exp(?:-(?:month|year))?|one-time-code|current-password|new-password)(?:\s|$)/i;
 
-function isSensitiveField(el: Element): boolean {
+export function isSensitiveField(el: Element): boolean {
   if (el.tagName === "INPUT" && (el as HTMLInputElement).type === "password") return true;
   const ac = el.getAttribute("autocomplete");
   return !!ac && SENSITIVE_AUTOCOMPLETE.test(ac);
@@ -360,68 +390,247 @@ export function cursorOf(el: Element | null): string {
 
 // Many kits only set the pointer on hover (Element Plus: `.el-calendar-day:hover
 // { cursor: pointer }`), so at snapshot time the computed cursor is "auto" for
-// every day except the one under the mouse. Read the stylesheets once per
-// Document (re-parsed whenever `doc.styleSheets.length` OR total `cssRules.length`
-// changes) for `:hover` rules that set a pointer and test the selector without `:hover`.
-// Cross-origin sheets refuse cssRules and are skipped.
-let hoverPointerSels: string[] = [];
-const hoverRulesCache = new WeakMap<
-  Document,
-  { sheetCount: number; ruleCount: number; selectors: string[]; combined: string }
->();
-
-function countSheetRules(doc: Document): { sheetCount: number; ruleCount: number } {
-  const sheets = doc.styleSheets;
-  const sheetCount = sheets?.length ?? 0;
-  let ruleCount = 0;
-  for (let i = 0; i < sheetCount; i++) {
-    try {
-      ruleCount += (sheets[i] as CSSStyleSheet).cssRules?.length ?? 0;
-    } catch {
-      /* cross-origin SecurityError */
-    }
-  }
-  return { sheetCount, ruleCount };
+// every day except the one under the mouse. Parse each CSSStyleSheet lazily and
+// cache per-sheet in a WeakMap keyed by CSSStyleSheet (invalidated when that
+// sheet's cssRules.length changes), so CSS-in-JS appending 1 rule to 1 sheet
+// doesn't re-scan every other sheet. All caches are document/sheet-scoped (no
+// module-global leak across Documents). Cross-origin sheets refuse cssRules and
+// mark the doc as having opaque styles.
+interface SheetRuleCache {
+  len: number;
+  hoverSels: string[];
+  pointerSels: string[];
+  nonPointerCursorSels: string[];
+  hideSels: string[];
+  visVisibleSels: string[];
+  zeroSizeSels: string[];
 }
 
-function getHoverPointerRules(doc: Document): { selectors: string[]; combined: string } {
-  const { sheetCount, ruleCount } = countSheetRules(doc);
-  const cached = hoverRulesCache.get(doc);
-  if (cached && cached.sheetCount === sheetCount && cached.ruleCount === ruleCount) return cached;
-  const selectors = collectHoverPointer(doc);
-  const entry = { sheetCount, ruleCount, selectors, combined: selectors.join(",") };
-  hoverRulesCache.set(doc, entry);
+interface DocStyleSummary {
+  hoverSels: string[];
+  hoverCombined: string;
+  pointerSels: string[];
+  pointerCombined: string;
+  nonPointerCursorSels: string[];
+  nonPointerCursorCombined: string;
+  hideSels: string[];
+  hideCombined: string;
+  visVisibleSels: string[];
+  visVisibleCombined: string;
+  zeroSizeSels: string[];
+  zeroSizeCombined: string;
+  hasOpaqueSheet: boolean;
+}
+
+const sheetRuleCache = new WeakMap<CSSStyleSheet, SheetRuleCache>();
+const docHoverSels = new WeakMap<Document, string[]>();
+
+/** Split a CSS selector list on top-level commas only (never inside `(...)`, `[...]`, or quotes). */
+function splitSelectorList(selectorText: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let quote = "";
+  for (let i = 0; i < selectorText.length; i++) {
+    const ch = selectorText[i];
+    if (quote) {
+      if (ch === "\\") { i++; continue; }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "(") parenDepth++;
+    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === "[") bracketDepth++;
+    else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (ch === "," && parenDepth === 0 && bracketDepth === 0) {
+      parts.push(selectorText.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(selectorText.slice(start));
+  return parts;
+}
+
+const TOO_BROAD_HOVER_SEL = /^(?:\*|div|span|body|html)$/i;
+const HOVER_PSEUDO_RE = /:hover(?![a-z0-9_-])/gi;
+const NOT_HOVER_RE = /:not\([^)]*:hover(?![a-z0-9_-])/i;
+
+function makeSelectorValidator(doc: Document): ((sel: string) => boolean) | null {
+  const css = (doc.defaultView as any)?.CSS ?? (typeof CSS !== "undefined" ? CSS : undefined);
+  if (typeof css?.supports !== "function") return null;
+  try {
+    if (css.supports("selector(a)") && !css.supports("selector(:not())")) {
+      return (sel: string) => {
+        try { return css.supports(`selector(${sel})`); } catch { return false; }
+      };
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+function sanitizeHoverSelector(part: string, validate: ((sel: string) => boolean) | null): string | null {
+  if (!/:hover(?![a-z0-9_-])/i.test(part)) return null;
+  if (NOT_HOVER_RE.test(part)) return null;
+  const sel = part.replace(HOVER_PSEUDO_RE, "").trim();
+  if (!sel) return null;
+  if (/\(\s*\)/.test(sel)) return null;
+  if (/^[>+~]|[>+~]$|[>+~]\s*[>+~]/.test(sel)) return null;
+  if (TOO_BROAD_HOVER_SEL.test(sel)) return null;
+  if (validate && !validate(sel)) return null;
+  return sel;
+}
+
+function isZeroSizeValue(v: string | undefined): boolean {
+  if (!v) return false;
+  const t = v.trim();
+  return t === "0" || t === "0px" || t === "0em" || t === "0rem" || t === "0%";
+}
+
+function parseSheetRules(sheet: CSSStyleSheet, validate: ((sel: string) => boolean) | null): SheetRuleCache | null {
+  let rules: CSSRuleList;
+  try {
+    rules = sheet.cssRules;
+  } catch {
+    return null; // cross-origin SecurityError
+  }
+  const len = rules?.length ?? 0;
+  const cached = sheetRuleCache.get(sheet);
+  if (cached && cached.len === len) return cached;
+
+  const hoverSels: string[] = [];
+  const pointerSels: string[] = [];
+  const nonPointerCursorSels: string[] = [];
+  const hideSels: string[] = [];
+  const visVisibleSels: string[] = [];
+  const zeroSizeSels: string[] = [];
+
+  const visit = (list: CSSRuleList | undefined) => {
+    for (const rule of Array.from(list ?? [])) {
+      const r = rule as CSSStyleRule & { cssRules?: CSSRuleList };
+      if (r.selectorText && r.style) {
+        const st = r.style;
+        const cursor = st.cursor;
+        const display = st.display;
+        const opacity = st.opacity;
+        const visibility = st.visibility;
+        const isHide =
+          display === "none" ||
+          opacity === "0" ||
+          opacity === "0%" ||
+          (opacity !== "" && Number(opacity) === 0) ||
+          visibility === "hidden" ||
+          visibility === "collapse";
+        const isVisVisible = visibility === "visible";
+        const isZeroSize =
+          isZeroSizeValue(st.width) ||
+          isZeroSizeValue(st.height) ||
+          isZeroSizeValue(st.maxWidth) ||
+          isZeroSizeValue(st.maxHeight) ||
+          isZeroSizeValue(st.fontSize) ||
+          !!st.clip ||
+          !!st.clipPath;
+        const isCursorPointer = cursor === "pointer";
+        const isCursorNonPointer = !!cursor && cursor !== "pointer" && cursor !== "inherit";
+
+        if (isCursorPointer || isCursorNonPointer || isHide || isVisVisible || isZeroSize) {
+          for (const rawPart of splitSelectorList(r.selectorText)) {
+            const part = rawPart.trim();
+            if (!part) continue;
+            if (isCursorPointer && /:hover(?![a-z0-9_-])/i.test(part)) {
+              const sel = sanitizeHoverSelector(part, validate);
+              if (sel) hoverSels.push(sel);
+            }
+            if (!part.includes("::")) {
+              if (isCursorPointer && !/:hover(?![a-z0-9_-])/i.test(part)) pointerSels.push(part);
+              if (isCursorNonPointer && !/:hover(?![a-z0-9_-])/i.test(part)) nonPointerCursorSels.push(part);
+              if (isHide) hideSels.push(part);
+              if (isVisVisible) visVisibleSels.push(part);
+              if (isZeroSize) zeroSizeSels.push(part);
+            }
+          }
+        }
+      } else if (r.cssRules) {
+        visit(r.cssRules); // @media / @supports / @layer
+      }
+    }
+  };
+  visit(rules);
+
+  const entry: SheetRuleCache = {
+    len,
+    hoverSels,
+    pointerSels,
+    nonPointerCursorSels,
+    hideSels,
+    visVisibleSels,
+    zeroSizeSels,
+  };
+  sheetRuleCache.set(sheet, entry);
   return entry;
 }
 
-/** Re-read the `:hover { cursor: pointer }` rules (snapshot and scan both call it). */
-export function refreshPointerRules(doc: Document): void {
-  hoverPointerSels = getHoverPointerRules(doc).selectors;
+function getDocStyles(doc: Document): DocStyleSummary {
+  const validate = makeSelectorValidator(doc);
+  const hoverSels: string[] = [];
+  const pointerSels: string[] = [];
+  const nonPointerCursorSels: string[] = [];
+  const hideSels: string[] = [];
+  const visVisibleSels: string[] = [];
+  const zeroSizeSels: string[] = [];
+  let hasOpaqueSheet = false;
+
+  const sheets: CSSStyleSheet[] = Array.from(doc.styleSheets ?? []) as CSSStyleSheet[];
+  const adopted = (doc as Document & { adoptedStyleSheets?: readonly CSSStyleSheet[] }).adoptedStyleSheets;
+  if (adopted?.length) {
+    for (const s of adopted) sheets.push(s);
+  }
+
+  for (const sheet of sheets) {
+    const parsed = parseSheetRules(sheet, validate);
+    if (!parsed) {
+      hasOpaqueSheet = true;
+      continue;
+    }
+    if (parsed.hoverSels.length) hoverSels.push(...parsed.hoverSels);
+    if (parsed.pointerSels.length) pointerSels.push(...parsed.pointerSels);
+    if (parsed.nonPointerCursorSels.length) nonPointerCursorSels.push(...parsed.nonPointerCursorSels);
+    if (parsed.hideSels.length) hideSels.push(...parsed.hideSels);
+    if (parsed.visVisibleSels.length) visVisibleSels.push(...parsed.visVisibleSels);
+    if (parsed.zeroSizeSels.length) zeroSizeSels.push(...parsed.zeroSizeSels);
+  }
+
+  docHoverSels.set(doc, hoverSels);
+  return {
+    hoverSels,
+    hoverCombined: hoverSels.join(","),
+    pointerSels,
+    pointerCombined: pointerSels.join(","),
+    nonPointerCursorSels,
+    nonPointerCursorCombined: nonPointerCursorSels.join(","),
+    hideSels,
+    hideCombined: hideSels.join(","),
+    visVisibleSels,
+    visVisibleCombined: visVisibleSels.join(","),
+    zeroSizeSels,
+    zeroSizeCombined: zeroSizeSels.join(","),
+    hasOpaqueSheet,
+  };
 }
 
-function collectHoverPointer(doc: Document): string[] {
-  const out: string[] = [];
-  const visit = (rules: CSSRuleList | undefined) => {
-    for (const rule of Array.from(rules ?? [])) {
-      const r = rule as CSSStyleRule & { cssRules?: CSSRuleList };
-      if (r.selectorText && r.style?.cursor === "pointer" && r.selectorText.includes(":hover")) {
-        for (const part of r.selectorText.split(",")) {
-          if (!part.includes(":hover")) continue;
-          const sel = part.replace(/:hover/g, "").trim();
-          if (sel && !/[>+~]$/.test(sel)) out.push(sel);
-        }
-      } else if (r.cssRules) visit(r.cssRules);              // @media / @supports / @layer
-    }
-  };
-  for (const sheet of Array.from(doc.styleSheets ?? [])) {
-    try { visit((sheet as CSSStyleSheet).cssRules); } catch { /* cross-origin */ }
-  }
-  return out;
+/** Re-read the `:hover { cursor: pointer }` rules for `doc` (snapshot and scan both call it). */
+export function refreshPointerRules(doc: Document): void {
+  getDocStyles(doc);
 }
 
 export function hasPointer(el: Element | null): boolean {
   if (!el) return false;
-  return cursorOf(el) === "pointer" || hoverPointerSels.some((sel) => safeMatches(el, sel));
+  if (cursorOf(el) === "pointer") return true;
+  const doc = el.ownerDocument;
+  if (!doc || el.getRootNode?.() !== doc) return false;
+  const sels = docHoverSels.get(doc) ?? getDocStyles(doc).hoverSels;
+  return sels.some((sel) => safeMatches(el, sel));
 }
 
 export function isPointerClickable(el: Element): boolean {
@@ -784,6 +993,31 @@ function dedupTree(root: TNode, stats: { deduped: number }): void {
   visit(root);
 }
 
+const PRUNABLE_CONTAINERS = new Set([
+  "region", "list", "article", "row", "cell", "group", "generic", "section", "heading",
+]);
+
+function pruneEmptyContainers(node: TNode): void {
+  const kept: TNode[] = [];
+  for (const child of node.children) {
+    if (child.kind === "el" && child.children.length > 0) {
+      pruneEmptyContainers(child);
+    }
+    if (
+      child.kind === "el" &&
+      !child.interactive &&
+      !child.name &&
+      !child.state &&
+      child.children.length === 0 &&
+      PRUNABLE_CONTAINERS.has(child.role ?? "")
+    ) {
+      continue;
+    }
+    kept.push(child);
+  }
+  node.children = kept;
+}
+
 // ── Serialisation + ref numbering ────────────────────────────────────────────
 function escapeName(s: string): string {
   return s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
@@ -832,7 +1066,7 @@ function render(
 
   const emit = (n: TNode, depth: number): boolean => {
     if (truncated) return false;
-    const pad = "  ".repeat(depth);
+    const pad = "  ".repeat(Math.min(depth, 6));
     if (n.kind === "text") {
       const line = `${pad}${JSON.stringify(n.text)}`;
       const nextLen = fits(line);
@@ -912,7 +1146,8 @@ function render(
         lines.push(sliced);
         charLen = sliced.length;
         if (n.interactive && previewId !== null && sliced.includes(`[${previewId}] `)) {
-          assignRefIn(state, n.el!);
+          const id = assignRefIn(state, n.el!);
+          state.refMeta.set(id, { role: n.role || "", name: n.name || "" });
           count++;
         }
       }
@@ -920,7 +1155,8 @@ function render(
       return false;
     }
     if (n.interactive) {
-      assignRefIn(state, n.el!);
+      const id = assignRefIn(state, n.el!);
+      state.refMeta.set(id, { role: n.role || "", name: n.name || "" });
       count++;
     }
     lines.push(line);
@@ -1041,8 +1277,8 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
   const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
   const win = doc.defaultView;
   const baseHref = win?.location?.href ?? doc.baseURI ?? "";
-  const { selectors: hoverSels, combined: hoverCombined } = getHoverPointerRules(doc);
-  hoverPointerSels = hoverSels;
+  const docStyles = getDocStyles(doc);
+  const { hoverSels, hoverCombined } = docStyles;
 
   const filter = pickFilter(opts.filters ?? [], baseHref);
   const dropSel = filter?.drop ?? [];
@@ -1087,18 +1323,57 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
     };
   }
 
+  // Detect native C++ Element.prototype.checkVisibility (real browsers) vs
+  // JS polyfills (like happy-dom, which loops getComputedStyle up the tree).
+  const hasNativeCheckVisibility =
+    typeof (rootNode as any).checkVisibility === "function" &&
+    /\[native code\]/.test(Function.prototype.toString.call((rootNode as any).checkVisibility));
+
+  // When all stylesheets are readable and reasonably sized, pre-index CSS rules
+  // for pointer/hide/visibility/zero-size once per snapshot so elements with no
+  // matching rules or inline styles skip getComputedStyle and zero-size checks.
+  const MAX_PREINDEX_SELS = 64;
+  const canUsePointerIndex =
+    !docStyles.hasOpaqueSheet &&
+    docStyles.pointerSels.length <= MAX_PREINDEX_SELS &&
+    docStyles.nonPointerCursorSels.length <= MAX_PREINDEX_SELS;
+  const canUseStyleFastPath =
+    !hasNativeCheckVisibility &&
+    canUsePointerIndex &&
+    docStyles.hideSels.length <= MAX_PREINDEX_SELS &&
+    docStyles.visVisibleSels.length <= MAX_PREINDEX_SELS &&
+    docStyles.zeroSizeSels.length <= MAX_PREINDEX_SELS;
+
   // Pre-compile selector sets once per snapshot (and lazily per open shadowRoot)
-  // so the DOM walk checks chrome/drop/hover in O(1).
+  // so the DOM walk checks chrome/drop/hover in O(1). Document-level hoverSels
+  // and stylesheet indices are NEVER run inside a ShadowRoot.
   const chromeSet = new Set<Element>();
   const dropSet = dropSel.length ? new Set<Element>() : null;
   const hoverSet = new Set<Element>();
+  const pointerSet = new Set<Element>();
+  const nonPointerCursorSet = new Set<Element>();
+  const hideSet = new Set<Element>();
+  const visVisibleSet = new Set<Element>();
+  const zeroSizeSet = new Set<Element>();
 
-  const indexScope = (scope: ParentNode) => {
+  const indexScope = (scope: ParentNode, isShadow: boolean) => {
     if (useChrome) addQueryMatches(scope, CHROME_SELECTORS, CHROME_SEL, chromeSet);
     if (dropSet) addQueryMatches(scope, dropSel, dropCombined, dropSet);
-    if (hoverSels.length) addQueryMatches(scope, hoverSels, hoverCombined, hoverSet);
+    if (!isShadow) {
+      if (hoverSels.length) addQueryMatches(scope, hoverSels, hoverCombined, hoverSet);
+      if (canUsePointerIndex) {
+        if (docStyles.pointerSels.length) addQueryMatches(scope, docStyles.pointerSels, docStyles.pointerCombined, pointerSet);
+        if (docStyles.nonPointerCursorSels.length) addQueryMatches(scope, docStyles.nonPointerCursorSels, docStyles.nonPointerCursorCombined, nonPointerCursorSet);
+      }
+      if (canUseStyleFastPath) {
+        if (docStyles.hideSels.length) addQueryMatches(scope, docStyles.hideSels, docStyles.hideCombined, hideSet);
+        if (docStyles.visVisibleSels.length) addQueryMatches(scope, docStyles.visVisibleSels, docStyles.visVisibleCombined, visVisibleSet);
+        if (docStyles.zeroSizeSels.length) addQueryMatches(scope, docStyles.zeroSizeSels, docStyles.zeroSizeCombined, zeroSizeSet);
+      }
+    }
   };
-  indexScope(rootNode);
+  const rootInShadow = rootNode.getRootNode?.() !== doc;
+  indexScope(rootNode, rootInShadow);
 
   // Pre-index label[for] lazily once per tree root (Document or open ShadowRoot)
   // so form inputs resolve their <label> in O(1) instead of O(N*F) querySelector calls.
@@ -1143,9 +1418,11 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
   const outsideViewport = (r: DOMRect) =>
     r.bottom <= 0 || r.top >= vh || (vw > 0 && (r.right <= 0 || r.left >= vw));
 
+  // Check cursor on rootNode (including doc.body) so `<body style="cursor:pointer">`
+  // does not falsely tag every direct child as `clickable`.
   const rootHasPointer =
-    rootNode !== doc.body &&
-    (cursorOf(rootNode) === "pointer" || hoverSels.some((s) => safeMatches(rootNode, s)));
+    cursorOf(rootNode) === "pointer" ||
+    (!rootInShadow && hoverSels.some((s) => safeMatches(rootNode, s)));
   const rootInsideRealControl =
     rootNode !== doc.body && !!rootNode.closest(REAL_CONTROL_SEL);
 
@@ -1155,12 +1432,16 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
   let walkEstChars = 0;
   let walkTruncated = false;
 
+  const INLINE_VIS_RE = /\b(?:display|opacity|visibility|all)\b/i;
+  const INLINE_CURSOR_RE = /\bcursor\b/i;
+
   const walk = (
     node: Node,
     into: TNode,
     parentHasPointer: boolean,
     insideRealControl: boolean,
     parentVisHidden: boolean,
+    inShadow: boolean,
   ) => {
     const children = renderedChildren(node);
     for (let i = 0; i < children.length; i++) {
@@ -1181,7 +1462,9 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
       const el = child as Element;
       const tag = el.tagName;
       if (SKIP_TAGS.has(tag)) continue;
-      if (el.getAttribute("aria-hidden") === "true") continue;
+      // Check [hidden] and aria-hidden BEFORE any style or layout calls.
+      if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") continue;
+      if (tag === "INPUT" && (el as HTMLInputElement).type === "hidden") continue;
 
       // Prune chrome/filter-dropped subtrees BEFORE paying for getComputedStyle
       // or getBoundingClientRect.
@@ -1189,32 +1472,105 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
       if (dropSet && dropSet.has(el)) { droppedSubtrees++; continue; }
 
       const isSlot = tag === "SLOT";
-      let style: CSSStyleDeclaration | null = null;
-      if (!isSlot && win) {
-        style = win.getComputedStyle(el);
-        if (style.display === "none" || style.opacity === "0") continue;
-      }
-
-      const elHasPointer = isSlot
-        ? parentHasPointer
-        : (style !== null && style.cursor === "pointer") || hoverSet.has(el);
-      const isReal = isRealControl(el);
-      const childInsideRealControl = insideRealControl || isReal;
-
-      if (style?.visibility === "hidden") {
-        // CSS visibility is inherited but descendants may override `visibility: visible`.
-        if (el.childElementCount > 0 || el.shadowRoot) {
-          if (el.shadowRoot) indexScope(el.shadowRoot);
-          walk(el, into, elHasPointer, childInsideRealControl, true);
-        }
-        continue;
-      }
-
       const isDomLeaf = !isSlot && el.childElementCount === 0 && !el.shadowRoot;
       const role = roleOf(el);
       const isPresentation = role === "presentation" || role === "none";
       const isInteractiveRole = !isPresentation && INTERACTIVE_ROLES.has(role);
       const hasHandlerOrTab = !isPresentation && (el.hasAttribute("onclick") || el.getAttribute("tabindex") === "0");
+      const isReal = isRealControl(el);
+      const childInsideRealControl = insideRealControl || isReal;
+
+      const inlineStyle = !isSlot ? el.getAttribute("style") : null;
+      const hasInlineVis = !!inlineStyle && INLINE_VIS_RE.test(inlineStyle);
+      const hasInlineCursor = !!inlineStyle && INLINE_CURSOR_RE.test(inlineStyle);
+
+      let elHasPointer = parentHasPointer;
+      let visHidden = false;
+
+      if (!isSlot && win) {
+        if (hasNativeCheckVisibility) {
+          const visAll = (el as any).checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+          if (!visAll) {
+            // Distinguish subtree-hiding (display:none / opacity:0 / content-visibility:hidden)
+            // from inherited visibility:hidden / visibility:collapse (descendants may override).
+            const visSubtree = (el as any).checkVisibility({ checkOpacity: true });
+            if (!visSubtree) continue;
+            visHidden = true;
+          }
+          if (hoverSet.has(el)) {
+            elHasPointer = true;
+          } else if (hasInlineCursor) {
+            elHasPointer = (el as HTMLElement).style?.cursor === "pointer";
+          } else if (parentHasPointer) {
+            elHasPointer =
+              canUsePointerIndex && !inShadow && nonPointerCursorSet.has(el)
+                ? win.getComputedStyle(el).cursor === "pointer"
+                : true;
+          } else if (canUsePointerIndex && !inShadow) {
+            elHasPointer = pointerSet.has(el) ? win.getComputedStyle(el).cursor === "pointer" : false;
+          } else if (
+            !visHidden &&
+            !isPresentation &&
+            !isInteractiveRole &&
+            !hasHandlerOrTab &&
+            !childInsideRealControl &&
+            (el.classList.length > 0 || !!el.id) &&
+            !hasRealControlDescendant(el)
+          ) {
+            elHasPointer = win.getComputedStyle(el).cursor === "pointer";
+          } else {
+            elHasPointer = false;
+          }
+        } else {
+          let style: CSSStyleDeclaration | null = null;
+          const needStyleForVis =
+            !canUseStyleFastPath ||
+            inShadow ||
+            hasInlineVis ||
+            tag === "DIALOG" ||
+            tag === "DETAILS" ||
+            hideSet.has(el) ||
+            (parentVisHidden && visVisibleSet.has(el));
+          if (needStyleForVis) {
+            style = win.getComputedStyle(el);
+            if (style.display === "none" || style.opacity === "0") continue;
+            visHidden =
+              style.visibility === "hidden" ||
+              style.visibility === "collapse" ||
+              (parentVisHidden && style.visibility !== "visible");
+          } else if (parentVisHidden) {
+            visHidden = true;
+          }
+
+          if (hoverSet.has(el)) {
+            elHasPointer = true;
+          } else if (hasInlineCursor) {
+            elHasPointer = (el as HTMLElement).style?.cursor === "pointer";
+          } else if (style !== null) {
+            elHasPointer = style.cursor === "pointer";
+          } else if (canUseStyleFastPath && !inShadow) {
+            if (pointerSet.has(el)) {
+              elHasPointer = win.getComputedStyle(el).cursor === "pointer";
+            } else if (parentHasPointer) {
+              elHasPointer = nonPointerCursorSet.has(el) ? win.getComputedStyle(el).cursor === "pointer" : true;
+            } else {
+              elHasPointer = false;
+            }
+          } else {
+            elHasPointer = win.getComputedStyle(el).cursor === "pointer";
+          }
+        }
+      }
+
+      if (visHidden) {
+        // CSS visibility is inherited but descendants may override `visibility: visible`.
+        if (el.childElementCount > 0 || el.shadowRoot) {
+          if (el.shadowRoot) indexScope(el.shadowRoot, true);
+          walk(el, into, elHasPointer, childInsideRealControl, true, el.shadowRoot ? true : inShadow);
+        }
+        continue;
+      }
+
       let pointerClickable = false;
       if (
         !isPresentation &&
@@ -1235,40 +1591,62 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
       }
 
       const interactive = isInteractiveRole || hasHandlerOrTab || pointerClickable;
+      const shouldEmit = !isPresentation && (interactive || STRUCTURAL_ROLES.has(role));
 
       // Under interactiveOnly, a non-interactive DOM leaf has no element children
       // and its text nodes are skipped anyway — skip getBoundingClientRect().
       if (interactiveOnly && isDomLeaf && !interactive) continue;
+      // An empty non-emitted DOM leaf (e.g. <img>, <br>, <i class="icon"></i>) emits nothing.
+      if (!shouldEmit && isDomLeaf && !el.firstChild) continue;
 
       let rect: DOMRect | null = null;
       if (isDomLeaf && layoutLive) {
-        rect = el.getBoundingClientRect();
-        if (rect.width === 0 && rect.height === 0) continue;
-        if (checkViewport && outsideViewport(rect)) continue;
+        const needRectCheck =
+          checkViewport ||
+          shouldEmit ||
+          !canUseStyleFastPath ||
+          inShadow ||
+          !!inlineStyle ||
+          zeroSizeSet.has(el);
+        if (needRectCheck) {
+          rect = el.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) continue;
+          if (checkViewport && outsideViewport(rect)) continue;
+        }
       }
 
-      if (el.shadowRoot) indexScope(el.shadowRoot);
+      const childInShadow = el.shadowRoot ? true : isSlot ? false : inShadow;
+      if (el.shadowRoot) indexScope(el.shadowRoot, true);
 
       if (isPresentation) {
-        walk(el, into, elHasPointer, childInsideRealControl, false);
+        walk(el, into, elHasPointer, childInsideRealControl, false, childInShadow);
         continue;
       }
 
-      const shouldEmit = interactive || STRUCTURAL_ROLES.has(role);
       if (!shouldEmit) {
-        walk(el, into, elHasPointer, childInsideRealControl, false);
+        walk(el, into, elHasPointer, childInsideRealControl, false, childInShadow);
         continue;
       }
       if (interactiveOnly && !interactive) {
-        walk(el, into, elHasPointer, childInsideRealControl, false);
+        walk(el, into, elHasPointer, childInsideRealControl, false, childInShadow);
         continue;
       }
 
       const labelMap = (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA")
         ? getLabelMapFor(el)
         : undefined;
-      const name = accessibleName(el, labelMap) || (pointerClickable ? pointerName(el) : "");
-      const leafByName = (NAME_IS_CONTENT.has(role) || pointerClickable) && !!name;
+      const hasCtrlChild = !isDomLeaf && hasRealControlDescendant(el);
+      const rawName = accessibleName(el, labelMap) || (pointerClickable ? pointerName(el) : "");
+      const leafByName = (NAME_IS_CONTENT.has(role) || pointerClickable) && !!rawName && !hasCtrlChild;
+      // When a non-interactive NAME_IS_CONTENT container (e.g. <h3><a href>Title</a></h3>)
+      // descends to expose nested controls, drop its textContent-synthesized name unless
+      // explicitly labelled so the heading text isn't duplicated above the link.
+      const hasExplicitName =
+        el.hasAttribute("aria-label") || el.hasAttribute("aria-labelledby") || el.hasAttribute("title");
+      const name =
+        !interactive && NAME_IS_CONTENT.has(role) && hasCtrlChild && !hasExplicitName
+          ? ""
+          : rawName;
       if (checkViewport && leafByName && !isDomLeaf) {
         rect = rect ?? el.getBoundingClientRect();
         if (outsideViewport(rect)) continue;
@@ -1289,7 +1667,7 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
       const nodeEstChars = (emittedRole.length || 3) + (name ? name.length + 3 : 0) + stateStr.length + 1;
 
       if (checkViewport && !leafByName) {
-        walk(el, n, elHasPointer, childInsideRealControl, false);
+        walk(el, n, elHasPointer, childInsideRealControl, false, childInShadow);
         if (n.children.length > 0) {
           into.children.push(n);
           walkEstChars += nodeEstChars;
@@ -1306,12 +1684,13 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
         into.children.push(n);
         walkEstChars += nodeEstChars;
         if (walkEstChars > walkBudget) { walkTruncated = true; return; }
-        if (!leafByName) walk(el, n, elHasPointer, childInsideRealControl, false);
+        if (!leafByName) walk(el, n, elHasPointer, childInsideRealControl, false, childInShadow);
       }
     }
   };
 
-  walk(rootNode, tree, rootHasPointer, rootInsideRealControl, false);
+  walk(rootNode, tree, rootHasPointer, rootInsideRealControl, false, rootInShadow);
+  pruneEmptyContainers(tree);
 
   const stats = { collapsed: 0, deduped: 0 };
   if (useCollapse) tree.children = collapseRuns(tree.children, stats);
