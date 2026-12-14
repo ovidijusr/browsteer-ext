@@ -4,20 +4,27 @@
 // This is the registrable domain, approximated without the full public-suffix
 // list: two labels, three under common country second levels, and one extra
 // label under shared hosting domains where each subdomain is a different owner.
-const COUNTRY_SECOND_LEVEL = /\.(co|com|org|net|gov|ac|edu)\.[a-z]{2}$/;
+const COUNTRY_SECOND_LEVEL = /\.(?:(?:co|com|org|net|gov|ac|edu)\.[a-z]{2}|(?:or|ne|go|gr|ed)\.jp|me\.uk|(?:or|go|ne)\.kr|id\.au)$/;
 const SHARED_HOSTS = [
+  "s3.amazonaws.com", "storage.googleapis.com",
   "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app", "web.app",
   "firebaseapp.com", "herokuapp.com", "azurewebsites.net", "cloudfront.net", "amazonaws.com",
-  "appspot.com", "blogspot.com", "onrender.com", "fly.dev", "repl.co", "glitch.me", "ngrok.io",
-  "ngrok-free.app", "translate.goog", "googleusercontent.com", "sharepoint.com", "atlassian.net",
-  "zendesk.com", "myshopify.com", "wordpress.com", "notion.site", "webflow.io", "surge.sh",
-];
+  "appspot.com", "blogspot.com", "onrender.com", "fly.dev", "railway.app", "r2.dev", "hf.space",
+  "repl.co", "glitch.me", "ngrok.io", "ngrok-free.app", "translate.goog", "googleusercontent.com",
+  "sharepoint.com", "atlassian.net", "zendesk.com", "myshopify.com", "wordpress.com", "notion.site",
+  "webflow.io", "surge.sh",
+].sort((a, b) => b.length - a.length);
 
 /** The site an address belongs to, or null when it is not a web page. */
 export function siteOf(url: string | null | undefined): string | null {
   if (!url) return null;
   let host: string;
-  try { const u = new URL(url); if (!/^https?:$/.test(u.protocol)) return null; host = u.hostname.toLowerCase(); } catch { return null; }
+  try {
+    const u = new URL(url);
+    if (!/^https?:$/.test(u.protocol)) return null;
+    host = u.hostname.toLowerCase().replace(/\.+$/, "");
+    if (!host) return null;
+  } catch { return null; }
   if (/^[\d.]+$/.test(host) || host.includes(":") || !host.includes(".")) return host; // IP or single label
   const parts = host.split(".");
   const shared = SHARED_HOSTS.find((s) => host.endsWith(`.${s}`));

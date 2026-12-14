@@ -6,7 +6,7 @@
 // `\bpost\b` not on "Posts"); Lithuanian entries stay stems because of inflection.
 // STRONG words guard every role. WEAK words are commitments only on buttons
 // ("Order" / "Post" / "Share" as a nav link is a section, not an action).
-export const RISK_RE = /\b(buy|purchase|checkout|pay|payment|subscribe|unsubscribe|send|submit|confirm|approve|publish|delete|remove|erase|log ?out|sign ?out|transfer|donate)\b|(pirkti|užsakyti|apmok|mokė|prenumer|siųsti|siusti|patvirtin|ištrin|istrin|šalin|salin|atšauk|atsauk|atsijung|užsisak|rezervuo|paskelb|dalintis|atsakyti)/i;
+export const RISK_RE = /\b(buy|purchase|checkout|pay|payment|subscribe|unsubscribe|send|submit|confirm|approve|authori[sz]e|revoke|deactivate|terminate|publish|delete|remove|erase|log ?out|sign ?out|transfer|donate)\b|(pirkti|užsakyti|apmok|mokė|prenumer|siųsti|siusti|patvirtin|ištrin|istrin|šalin|salin|atšauk|atsauk|atsijung|užsisak|rezervuo|paskelb|dalintis|atsakyti)/i;
 export const RISK_WEAK_RE = /\b(order|post|reply|share|cancel|book|reserve)\b/i;
 
 export function needsGuard(c: { role: string; name: string }): boolean {

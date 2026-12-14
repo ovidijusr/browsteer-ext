@@ -13,17 +13,95 @@
 // and all three are switched off by `raw`.
 
 // ── Ref table ────────────────────────────────────────────────────────────────
-// Ephemeral ref → element map. Rebuilt on every snapshot. Refs are ONLY valid
-// until the next snapshot/navigation (documented to Claude in the tool desc).
-let refMap = new Map<number, Element>();
-
-export function getRef(ref: number): Element | undefined {
-  return refMap.get(ref);
+// Stable monotonic lifetime refs per Document: within a Document, each Element
+// keeps its first-assigned ref across consecutive snapshots/form reports, and a
+// ref ID is NEVER reassigned to a different element after DOM mutations.
+interface DocRefState {
+  next: number;
+  elToRef: WeakMap<Element, number>;
+  refToEl: Map<number, Element>;
 }
 
-/** Replace the ref table with a plain list (refs 1..n) — used by the visual scan. */
+const docRefs = new WeakMap<Document, DocRefState>();
+const allRefToEl = new Map<number, { doc: Document; el: Element }>();
+let activeDoc: Document | null = null;
+// Temporary 1..n lookup override used only by visual scan() via setRefs().
+// Cleared on the next snapshot()/formReport() without disturbing docRefs.
+let scanOverride: Map<number, Element> | null = null;
+
+function pruneRefs(state: DocRefState): void {
+  if (allRefToEl.size > 5000) {
+    for (const [id, entry] of allRefToEl) {
+      if (!entry.el.isConnected) {
+        allRefToEl.delete(id);
+        docRefs.get(entry.doc)?.refToEl.delete(id);
+      }
+    }
+  }
+  if (state.refToEl.size > 5000) {
+    for (const [id, el] of state.refToEl) {
+      if (!el.isConnected) state.refToEl.delete(id);
+    }
+  }
+}
+
+function refStateFor(doc: Document): DocRefState {
+  let state = docRefs.get(doc);
+  if (!state) {
+    state = { next: 1, elToRef: new WeakMap(), refToEl: new Map() };
+    docRefs.set(doc, state);
+  }
+  if (activeDoc !== doc) {
+    allRefToEl.clear();
+    for (const [id, el] of state.refToEl) {
+      if (el.isConnected) allRefToEl.set(id, { doc, el });
+      else state.refToEl.delete(id);
+    }
+    activeDoc = doc;
+  } else {
+    pruneRefs(state);
+  }
+  return state;
+}
+
+function assignRefIn(doc: Document, state: DocRefState, el: Element): number {
+  const existing = state.elToRef.get(el);
+  if (existing !== undefined) {
+    state.refToEl.set(existing, el);
+    allRefToEl.set(existing, { doc, el });
+    return existing;
+  }
+  const id = state.next++;
+  state.elToRef.set(el, id);
+  state.refToEl.set(id, el);
+  allRefToEl.set(id, { doc, el });
+  return id;
+}
+
+/** Return the stable lifetime ref for `el`, assigning a new monotonic ID if unseen. */
+export function assignRef(el: Element): number {
+  const doc = el.ownerDocument;
+  return assignRefIn(doc, refStateFor(doc), el);
+}
+
+export function getRef(ref: number): Element | undefined {
+  if (scanOverride) {
+    const el = scanOverride.get(ref);
+    return el?.isConnected ? el : undefined;
+  }
+  const entry = allRefToEl.get(ref);
+  if (!entry) return undefined;
+  if (!entry.el.isConnected) {
+    allRefToEl.delete(ref);
+    docRefs.get(entry.doc)?.refToEl.delete(ref);
+    return undefined;
+  }
+  return entry.el;
+}
+
+/** Replace the active lookup with a plain list (refs 1..n) — used by the visual scan. */
 export function setRefs(els: Element[]): void {
-  refMap = new Map(els.map((el, i) => [i + 1, el] as [number, Element]));
+  scanOverride = new Map(els.map((el, i) => [i + 1, el] as [number, Element]));
 }
 
 // ── Roles ────────────────────────────────────────────────────────────────────
@@ -85,6 +163,7 @@ const CHROME_SELECTORS = [
   "#onetrust-consent-sdk", "#usercentrics-root", ".cc-window",
   '[id^="sp_message_container"]', "#CybotCookiebotDialog",
 ];
+const CHROME_SEL = CHROME_SELECTORS.join(",");
 
 const COLLAPSE_MIN = 5;      // shortest run of look-alike siblings worth collapsing
 const DEDUP_MIN_LINES = 3;   // smallest repeated subtree worth replacing with a marker
@@ -207,12 +286,6 @@ export function stateOf(el: Element): string {
   return parts.length ? " " + parts.join(" ") : "";
 }
 
-/** Actionable = worth a ref (click/fill targets). Text/containers get no ref. */
-function isInteractive(el: Element, role: string): boolean {
-  return INTERACTIVE_ROLES.has(role) || el.hasAttribute("onclick") || el.getAttribute("tabindex") === "0"
-    || isPointerClickable(el);
-}
-
 // ── Pointer-only controls ────────────────────────────────────────────────────
 // Framework widgets often make a bare <img>, <td> or <div> clickable with an
 // addEventListener the content script cannot see (usjticketing.com's Element
@@ -225,6 +298,18 @@ function isInteractive(el: Element, role: string): boolean {
 export const REAL_CONTROL_SEL =
   "a[href], button, input, select, textarea, [role=button], [role=link], [role=checkbox], [role=radio], [role=tab], [role=option], [role=menuitem]";
 
+const REAL_CONTROL_ATTR_ROLES = new Set([
+  "button", "link", "checkbox", "radio", "tab", "option", "menuitem",
+]);
+
+function isRealControl(el: Element): boolean {
+  const tag = el.tagName;
+  if (tag === "BUTTON" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return true;
+  if (tag === "A" && el.hasAttribute("href")) return true;
+  const r = el.getAttribute("role");
+  return !!r && REAL_CONTROL_ATTR_ROLES.has(r);
+}
+
 export function cursorOf(el: Element | null): string {
   const win = el?.ownerDocument?.defaultView;
   if (!el || !win) return "";
@@ -234,11 +319,26 @@ export function cursorOf(el: Element | null): string {
 // Many kits only set the pointer on hover (Element Plus: `.el-calendar-day:hover
 // { cursor: pointer }`), so at snapshot time the computed cursor is "auto" for
 // every day except the one under the mouse. Read the stylesheets once per
-// snapshot for `:hover` rules that set a pointer and test the selector without
-// the `:hover`. Cross-origin sheets refuse cssRules and are skipped.
+// Document (re-parsed only when `doc.styleSheets.length` changes) for `:hover`
+// rules that set a pointer and test the selector without the `:hover`.
+// Cross-origin sheets refuse cssRules and are skipped.
 let hoverPointerSels: string[] = [];
+const hoverRulesCache = new WeakMap<Document, { sheetCount: number; selectors: string[]; combined: string }>();
+
+function getHoverPointerRules(doc: Document): { selectors: string[]; combined: string } {
+  const sheetCount = doc.styleSheets?.length ?? 0;
+  const cached = hoverRulesCache.get(doc);
+  if (cached && cached.sheetCount === sheetCount) return cached;
+  const selectors = collectHoverPointer(doc);
+  const entry = { sheetCount, selectors, combined: selectors.join(",") };
+  hoverRulesCache.set(doc, entry);
+  return entry;
+}
+
 /** Re-read the `:hover { cursor: pointer }` rules (snapshot and scan both call it). */
-export function refreshPointerRules(doc: Document): void { hoverPointerSels = collectHoverPointer(doc); }
+export function refreshPointerRules(doc: Document): void {
+  hoverPointerSels = getHoverPointerRules(doc).selectors;
+}
 
 function collectHoverPointer(doc: Document): string[] {
   const out: string[] = [];
@@ -300,16 +400,16 @@ export function pointerName(el: Element): string {
 
 // ── Visibility ───────────────────────────────────────────────────────────────
 // A zero-size box means "invisible" only where a layout engine actually ran.
-// Headless DOMs report 0×0 for every node, so probing <body> once tells us
-// whether the rect check is evidence or noise.
+// Headless DOMs report 0×0 for every node, so probing <body> tells us whether
+// the rect check is evidence or noise. Only cache `true` — never permanently
+// cache `false`, so an initial 0×0 SPA mount doesn't poison later snapshots.
 const layoutCache = new WeakMap<Document, boolean>();
 function hasLayout(doc: Document | null | undefined): boolean {
   if (!doc) return false;
-  const cached = layoutCache.get(doc);
-  if (cached !== undefined) return cached;
+  if (layoutCache.get(doc)) return true;
   const r = doc.body?.getBoundingClientRect?.();
   const has = !!r && (r.width > 0 || r.height > 0);
-  layoutCache.set(doc, has);
+  if (has) layoutCache.set(doc, true);
   return has;
 }
 
@@ -320,26 +420,13 @@ export function isVisible(el: Element): boolean {
   const win = doc?.defaultView;
   if (win) {
     const style = win.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden") return false;
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
   }
-  if (hasLayout(doc)) {
+  if (el.childElementCount === 0 && !el.shadowRoot && hasLayout(doc)) {
     const rect = el.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0 && el.childElementCount === 0) return false;
+    if (rect.width === 0 && rect.height === 0) return false;
   }
   return true;
-}
-
-// ── Salience policy ──────────────────────────────────────────────────────────
-type Decision = "emit" | "skip-subtree" | "transparent";
-
-function classify(el: Element, role: string): Decision {
-  if (SKIP_TAGS.has(el.tagName)) return "skip-subtree";
-  if (el.getAttribute("aria-hidden") === "true") return "skip-subtree";
-  if (role === "presentation" || role === "none") return "transparent";
-  if (INTERACTIVE_ROLES.has(role) || STRUCTURAL_ROLES.has(role)) return "emit";
-  if (el.hasAttribute("onclick") || el.getAttribute("tabindex") === "0") return "emit";
-  if (isPointerClickable(el)) return "emit";
-  return "transparent";
 }
 
 // ── Pruning filters ──────────────────────────────────────────────────────────
@@ -354,11 +441,6 @@ export interface Filter {
 
 function safeMatches(el: Element, sel: string): boolean {
   try { return el.matches(sel); } catch { return false; }
-}
-
-function safeMatchesAny(el: Element, sels: string[]): boolean {
-  for (const s of sels) if (safeMatches(el, s)) return true;
-  return false;
 }
 
 function globToRegex(glob: string): RegExp {
@@ -454,6 +536,8 @@ export interface SnapshotResult {
   deduped: number;        // lines saved by subtree dedup
   rootMissing?: boolean;
   extracted?: boolean;
+  truncated?: boolean;
+  totalChars?: number;
 }
 
 export interface SnapshotOpts {
@@ -465,6 +549,12 @@ export interface SnapshotOpts {
   collapse?: boolean;
   /** Replace repeated identical subtrees with a marker. Default true. */
   dedup?: boolean;
+  /** Maximum characters in rendered tree before truncating. Default 40_000. */
+  maxChars?: number;
+  /** When layout is live, skip leaf elements completely outside [0, innerHeight]. Default false. */
+  viewportOnly?: boolean;
+  /** Optional element to scope the snapshot to (overrides filter.root). */
+  root?: Element;
 }
 
 /** Names that differ only by their numbers are "the same shape". */
@@ -517,19 +607,6 @@ function collapseRuns(children: TNode[], stats: { collapsed: number }): TNode[] 
   return out;
 }
 
-/** Ref-free rendering of a subtree — the identity used for dedup. */
-function shapeOf(n: TNode): string {
-  if (n.kind === "text") return `t:${n.text}`;
-  if (n.kind === "collapsed") return `c:${n.role}:${normName(n.firstName)}:${n.count}`;
-  if (n.kind === "omitted") return `o:${n.count}`;
-  const self = `${n.role}|${n.name ?? ""}|${n.state ?? ""}`;
-  return n.children.length ? `${self}(${n.children.map(shapeOf).join(",")})` : self;
-}
-
-function countLines(n: TNode): number {
-  return 1 + n.children.reduce((a, c) => a + countLines(c), 0);
-}
-
 /** Interactive elements inside a subtree, document order — so an elided block
  *  keeps its refs and stays clickable instead of becoming a dead end. */
 function interactiveEls(n: TNode, into: Element[] = []): Element[] {
@@ -542,14 +619,42 @@ function interactiveEls(n: TNode, into: Element[] = []): Element[] {
 // DEDUP — sites render the same block twice (autoplius ships its entire
 // financing calculator top and bottom, verbatim). The second copy is paid for in
 // full but adds nothing, so replace it with a one-line marker.
+// Memoizes line counts and subtree shapes so dedup runs in O(N).
 function dedupTree(root: TNode, stats: { deduped: number }): void {
+  const shapeCache = new WeakMap<TNode, string>();
+  const linesCache = new WeakMap<TNode, number>();
+
+  const getLines = (n: TNode): number => {
+    const cached = linesCache.get(n);
+    if (cached !== undefined) return cached;
+    let total = 1;
+    for (const c of n.children) total += getLines(c);
+    linesCache.set(n, total);
+    return total;
+  };
+
+  const getShape = (n: TNode): string => {
+    const cached = shapeCache.get(n);
+    if (cached !== undefined) return cached;
+    let s: string;
+    if (n.kind === "text") s = `t:${n.text}`;
+    else if (n.kind === "collapsed") s = `c:${n.role}:${normName(n.firstName)}:${n.count}`;
+    else if (n.kind === "omitted") s = `o:${n.count}`;
+    else {
+      const self = `${n.role}|${n.name ?? ""}|${n.state ?? ""}`;
+      s = n.children.length ? `${self}(${n.children.map(getShape).join(",")})` : self;
+    }
+    shapeCache.set(n, s);
+    return s;
+  };
+
   const seen = new Set<string>();
   const visit = (node: TNode) => {
     const kept: TNode[] = [];
     for (const child of node.children) {
-      const lines = countLines(child);
+      const lines = getLines(child);
       if (child.kind === "el" && lines >= DEDUP_MIN_LINES) {
-        const shape = shapeOf(child);
+        const shape = getShape(child);
         if (seen.has(shape)) {
           // Keep the refs: the copy is redundant to *read*, but its controls are
           // still real and may be the ones on screen. This also means a repeated
@@ -569,9 +674,29 @@ function dedupTree(root: TNode, stats: { deduped: number }): void {
 }
 
 // ── Serialisation + ref numbering ────────────────────────────────────────────
-function render(root: TNode): { tree: string; count: number } {
-  refMap = new Map();
-  let ref = 0;
+function escapeName(s: string): string {
+  return s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function formatRefRanges(ids: number[]): string {
+  const ranges: string[] = [];
+  let start = ids[0], prev = ids[0];
+  for (let i = 1; i < ids.length; i++) {
+    if (ids[i] === prev + 1) {
+      prev = ids[i];
+    } else {
+      ranges.push(start === prev ? `${start}` : `${start}-${prev}`);
+      start = prev = ids[i];
+    }
+  }
+  ranges.push(start === prev ? `${start}` : `${start}-${prev}`);
+  return ranges.join(",");
+}
+
+function render(doc: Document, root: TNode): { tree: string; count: number } {
+  scanOverride = null;
+  const state = refStateFor(doc);
+  let count = 0;
   const lines: string[] = [];
 
   const emit = (n: TNode, depth: number) => {
@@ -581,55 +706,70 @@ function render(root: TNode): { tree: string; count: number } {
       const els = n.els ?? [];
       let span = "";
       if (els.length) {
-        const first = ++ref;
-        refMap.set(first, els[0]);
-        for (let k = 1; k < els.length; k++) refMap.set(++ref, els[k]);
-        span = els.length === 1 ? `, ref [${first}]` : `, refs [${first}-${ref}] still clickable`;
+        const ids = els.map((el) => assignRefIn(doc, state, el));
+        count += ids.length;
+        span = ids.length === 1
+          ? `, ref [${ids[0]}]`
+          : `, refs [${formatRefRanges(ids)}] still clickable`;
       }
       lines.push(`${pad}↩ identical to an earlier block (${n.count} lines omitted${span})`);
       return;
     }
     if (n.kind === "collapsed") {
-      const first = ++ref;
-      refMap.set(first, n.els![0]);
-      for (let k = 1; k < n.els!.length; k++) refMap.set(++ref, n.els![k]);
-      const last = ref;
+      const ids = n.els!.map((el) => assignRefIn(doc, state, el));
+      count += ids.length;
+      const range = formatRefRanges(ids);
       const span = n.firstName && n.lastName && n.firstName !== n.lastName
-        ? ` "${n.firstName}…${n.lastName}"`
-        : n.firstName ? ` "${n.firstName}"` : "";
-      lines.push(`${pad}[${first}-${last}] ${n.role}${span} ×${n.count} collapsed`);
+        ? ` "${escapeName(n.firstName)}…${escapeName(n.lastName)}"`
+        : n.firstName ? ` "${escapeName(n.firstName)}"` : "";
+      lines.push(`${pad}[${range}] ${n.role}${span} ×${n.count} collapsed`);
       return;
     }
     let line = pad;
     if (n.interactive) {
-      const id = ++ref;
-      refMap.set(id, n.el!);
+      const id = assignRefIn(doc, state, n.el!);
+      count++;
       line += `[${id}] `;
     }
-    line += (n.role || n.el!.tagName.toLowerCase()) + (n.name ? ` "${n.name}"` : "") + (n.state ?? "");
+    line += (n.role || n.el!.tagName.toLowerCase()) + (n.name ? ` "${escapeName(n.name)}"` : "") + (n.state ?? "");
     lines.push(line);
     for (const c of n.children) emit(c, depth + 1);
   };
 
   for (const c of root.children) emit(c, 0);
-  return { tree: lines.join("\n"), count: ref };
+  return { tree: lines.join("\n"), count };
+}
+
+const DEFAULT_MAX_CHARS = 40_000;
+
+function truncateTree(tree: string, maxChars: number): { tree: string; truncated: boolean; totalChars: number } {
+  const full = tree.length;
+  if (!(maxChars > 0) || full <= maxChars) return { tree, truncated: false, totalChars: full };
+  let cut = tree.lastIndexOf("\n", maxChars);
+  if (cut <= 0) cut = maxChars;
+  const body = tree.slice(0, cut);
+  const kept = body.length;
+  const notice = `\n⚠ truncated at ${kept} of ${full} chars — scope with ref, pass viewportOnly:true, or save a filter`;
+  return { tree: body + notice, truncated: true, totalChars: full };
 }
 
 // ── Extraction mode ──────────────────────────────────────────────────────────
 // One positional row per item, fields read from DOM nodes: `[id] v1;v2;…` with a
 // leading legend. Items keep refs so click still works, and each row carries its
 // href (factored) so following a result needs no extra round-trip.
-function extractRows(filter: Filter, root: ParentNode, baseHref: string): { tree: string; count: number } {
+function extractRows(doc: Document, filter: Filter, root: ParentNode, baseHref: string): { tree: string; count: number } {
   const ex = filter.extract!;
   const items = Array.from(root.querySelectorAll(ex.item)).filter((el) => isVisible(el));
-  refMap = new Map();
+  scanOverride = null;
+  const state = refStateFor(doc);
 
-  const rows = items.map((item, idx) => {
-    refMap.set(idx + 1, item);
-    return ex.fields.map((f) => {
+  const rows = items.map((item) => {
+    const id = assignRefIn(doc, state, item);
+    const vals = ex.fields.map((f) => {
       const el = f.sel ? item.querySelector(f.sel) : item;
       return clean(el?.textContent).replace(/;/g, ","); // guard the delimiter
     });
+    return { id, vals };
   });
 
   const hrefs = items.map((el) => absoluteHref(el, baseHref));
@@ -644,9 +784,9 @@ function extractRows(filter: Filter, root: ParentNode, baseHref: string): { tree
   }
 
   const lines = [legend];
-  rows.forEach((vals, idx) => {
+  rows.forEach(({ id, vals }, idx) => {
     const all = anyHref ? [...vals, mids[idx] ?? ""] : vals;
-    lines.push(`[${idx + 1}] ${all.join(";")}`);
+    lines.push(`[${id}] ${all.join(";")}`);
   });
   return { tree: lines.join("\n"), count: items.length };
 }
@@ -656,14 +796,28 @@ function extractRows(filter: Filter, root: ParentNode, baseHref: string): { tree
 // the light children shown only where a <slot> places them. Walking childNodes
 // alone made every web-component control (<gds-input>, <sl-button>…) invisible.
 // Closed roots stay closed — no API reaches them.
-function renderedChildren(node: Node): Node[] {
+function renderedChildren(node: Node): ArrayLike<Node> {
   const el = node as Element;
-  if (el.shadowRoot) return Array.from(el.shadowRoot.childNodes);
+  if (el.shadowRoot) return el.shadowRoot.childNodes;
   if (el.tagName === "SLOT") {
-    const assigned = (el as HTMLSlotElement).assignedNodes?.({ flatten: true }) ?? [];
-    return assigned.length ? assigned : Array.from(el.childNodes);
+    const assigned = (el as HTMLSlotElement).assignedNodes?.({ flatten: true });
+    if (assigned && assigned.length) return assigned;
   }
-  return Array.from(node.childNodes);
+  return node.childNodes;
+}
+
+function addQueryMatches(scope: ParentNode, selectors: string[], combined: string, into: Set<Element>): void {
+  if (!selectors.length) return;
+  try {
+    for (const el of scope.querySelectorAll(combined)) into.add(el);
+    return;
+  } catch {
+    for (const s of selectors) {
+      try {
+        for (const el of scope.querySelectorAll(s)) into.add(el);
+      } catch { /* ignore invalid selector */ }
+    }
+  }
 }
 
 // ── Entry point ──────────────────────────────────────────────────────────────
@@ -672,44 +826,105 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
   const useChrome = opts.chrome !== false;
   const useCollapse = opts.collapse !== false;
   const useDedup = opts.dedup !== false;
-  const baseHref = doc.defaultView?.location?.href ?? doc.baseURI ?? "";
-  refreshPointerRules(doc);
+  const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
+  const win = doc.defaultView;
+  const baseHref = win?.location?.href ?? doc.baseURI ?? "";
+  const { selectors: hoverSels, combined: hoverCombined } = getHoverPointerRules(doc);
+  hoverPointerSels = hoverSels;
 
   const filter = pickFilter(opts.filters ?? [], baseHref);
   const dropSel = filter?.drop ?? [];
+  const dropCombined = dropSel.join(",");
   const dropText = (filter?.dropText ?? []).map(textMatcher);
   let droppedSubtrees = 0;
   let droppedText = 0;
   let chromeDropped = 0;
 
-  let rootNode: Element = doc.body;
+  let rootNode: Element = opts.root ?? doc.body;
   let rootMissing = false;
-  if (filter?.root) {
+  if (!opts.root && filter?.root) {
     const r = doc.querySelector(filter.root);
     if (r) rootNode = r; else rootMissing = true;
   }
 
   // Extraction mode. Falls through to the normal walk if it finds zero items
   // (selector stale / wrong page variant).
-  if (filter?.extract) {
-    const res = extractRows(filter, rootNode, baseHref);
+  if (filter?.extract && rootNode) {
+    const res = extractRows(doc, filter, rootNode, baseHref);
     if (res.count > 0) {
+      const bounded = truncateTree(res.tree, maxChars);
       return {
-        url: baseHref, count: res.count, tree: res.tree,
+        url: baseHref, count: res.count, tree: bounded.tree,
         applied: filter.name, rootApplied: filter.root ?? null,
         dropped: { subtrees: 0, textLines: 0 },
         chrome: 0, collapsed: 0, deduped: 0,
         rootMissing, extracted: true,
+        ...(bounded.truncated ? { truncated: true, totalChars: bounded.totalChars } : {}),
       };
     }
   }
 
   const tree: TNode = { kind: "el", children: [] };
+  if (!rootNode) {
+    return {
+      url: baseHref, count: 0, tree: "",
+      applied: filter?.name ?? null,
+      rootApplied: filter?.root && !rootMissing ? filter.root : null,
+      dropped: { subtrees: 0, textLines: 0 },
+      chrome: 0, collapsed: 0, deduped: 0, rootMissing,
+    };
+  }
 
-  const walk = (node: Node, into: TNode) => {
-    for (const child of renderedChildren(node)) {
+  // Pre-compile selector sets once per snapshot (and lazily per open shadowRoot)
+  // so the DOM walk checks chrome/drop/hover in O(1).
+  const chromeSet = new Set<Element>();
+  const dropSet = dropSel.length ? new Set<Element>() : null;
+  const hoverSet = new Set<Element>();
+
+  const indexScope = (scope: ParentNode) => {
+    if (useChrome) addQueryMatches(scope, CHROME_SELECTORS, CHROME_SEL, chromeSet);
+    if (dropSet) addQueryMatches(scope, dropSel, dropCombined, dropSet);
+    if (hoverSels.length) addQueryMatches(scope, hoverSels, hoverCombined, hoverSet);
+  };
+  indexScope(rootNode);
+
+  const hasRealCtrlCache = new WeakMap<Element, boolean>();
+  const hasRealControlDescendant = (el: Element): boolean => {
+    const cached = hasRealCtrlCache.get(el);
+    if (cached !== undefined) return cached;
+    for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+      if (isRealControl(c) || hasRealControlDescendant(c)) {
+        hasRealCtrlCache.set(el, true);
+        return true;
+      }
+    }
+    hasRealCtrlCache.set(el, false);
+    return false;
+  };
+
+  const layoutLive = hasLayout(doc);
+  const vh = win?.innerHeight ?? 0;
+  const checkViewport = !!opts.viewportOnly && layoutLive && vh > 0;
+  const outsideViewport = (r: DOMRect) => r.bottom <= 0 || r.top >= vh;
+
+  const rootHasPointer =
+    rootNode !== doc.body &&
+    (cursorOf(rootNode) === "pointer" || hoverSels.some((s) => safeMatches(rootNode, s)));
+  const rootInsideRealControl =
+    rootNode !== doc.body && !!rootNode.closest(REAL_CONTROL_SEL);
+
+  const walk = (
+    node: Node,
+    into: TNode,
+    parentHasPointer: boolean,
+    insideRealControl: boolean,
+    parentVisHidden: boolean,
+  ) => {
+    const children = renderedChildren(node);
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
       if (child.nodeType === 3 /* TEXT_NODE */) {
-        if (interactiveOnly) continue;
+        if (interactiveOnly || parentVisHidden) continue;
         const t = clean(child.textContent);
         if (!t) continue;
         if (dropText.some((m) => m(t))) { droppedText++; continue; }
@@ -718,39 +933,127 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
       }
       if (child.nodeType !== 1 /* ELEMENT_NODE */) continue;
       const el = child as Element;
-      if (!isVisible(el)) continue;
-      if (useChrome && safeMatchesAny(el, CHROME_SELECTORS)) { chromeDropped++; continue; }
-      if (dropSel.length && safeMatchesAny(el, dropSel)) { droppedSubtrees++; continue; }
+      const tag = el.tagName;
+      if (SKIP_TAGS.has(tag)) continue;
+      if (el.getAttribute("aria-hidden") === "true") continue;
+
+      const isSlot = tag === "SLOT";
+      let style: CSSStyleDeclaration | null = null;
+      if (!isSlot && win) {
+        style = win.getComputedStyle(el);
+        if (style.display === "none" || style.opacity === "0") continue;
+      }
+
+      const elHasPointer = isSlot
+        ? parentHasPointer
+        : (style !== null && style.cursor === "pointer") || hoverSet.has(el);
+      const isReal = isRealControl(el);
+      const childInsideRealControl = insideRealControl || isReal;
+
+      if (style?.visibility === "hidden") {
+        // CSS visibility is inherited but descendants may override `visibility: visible`.
+        if (el.childElementCount > 0 || el.shadowRoot) {
+          if (el.shadowRoot) indexScope(el.shadowRoot);
+          walk(el, into, elHasPointer, childInsideRealControl, true);
+        }
+        continue;
+      }
+
+      const isDomLeaf = !isSlot && el.childElementCount === 0 && !el.shadowRoot;
+      let rect: DOMRect | null = null;
+      if (isDomLeaf && layoutLive) {
+        rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+        if (checkViewport && outsideViewport(rect)) continue;
+      }
+
+      if (useChrome && chromeSet.has(el)) { chromeDropped++; continue; }
+      if (dropSet && dropSet.has(el)) { droppedSubtrees++; continue; }
+
+      if (el.shadowRoot) indexScope(el.shadowRoot);
+
       const role = roleOf(el);
-      const decision = classify(el, role);
-      if (decision === "skip-subtree") continue;
-      if (decision !== "emit") { walk(el, into); continue; } // transparent wrapper
-      const interactive = isInteractive(el, role);
-      if (interactiveOnly && !interactive) { walk(el, into); continue; }
-      const pointer = interactive && !INTERACTIVE_ROLES.has(role) && isPointerClickable(el);
-      const name = accessibleName(el) || (pointer ? pointerName(el) : "");
+      if (role === "presentation" || role === "none") {
+        walk(el, into, elHasPointer, childInsideRealControl, false);
+        continue;
+      }
+
+      const isInteractiveRole = INTERACTIVE_ROLES.has(role);
+      const hasHandlerOrTab = el.hasAttribute("onclick") || el.getAttribute("tabindex") === "0";
+      let pointerClickable = false;
+      if (
+        !isInteractiveRole &&
+        elHasPointer &&
+        !parentHasPointer &&
+        tag !== "BODY" &&
+        tag !== "HTML" &&
+        !childInsideRealControl &&
+        !hasRealControlDescendant(el)
+      ) {
+        if (tag === "LABEL") {
+          const ctl = (el as HTMLLabelElement).control;
+          pointerClickable = !!ctl && !isVisible(ctl);
+        } else {
+          pointerClickable = true;
+        }
+      }
+
+      const interactive = isInteractiveRole || hasHandlerOrTab || pointerClickable;
+      const shouldEmit = interactive || STRUCTURAL_ROLES.has(role);
+      if (!shouldEmit) {
+        walk(el, into, elHasPointer, childInsideRealControl, false);
+        continue;
+      }
+      if (interactiveOnly && !interactive) {
+        walk(el, into, elHasPointer, childInsideRealControl, false);
+        continue;
+      }
+
+      const name = accessibleName(el) || (pointerClickable ? pointerName(el) : "");
+      const leafByName = (NAME_IS_CONTENT.has(role) || pointerClickable) && !!name;
+      if (checkViewport && leafByName && !isDomLeaf) {
+        rect = rect ?? el.getBoundingClientRect();
+        if (outsideViewport(rect)) continue;
+      }
+
       const n: TNode = {
-        kind: "el", role: pointer && (!role || role === "img" || role === "cell") ? "clickable" : role,
-        name, state: stateOf(el), el, interactive,
-        leafByName: (NAME_IS_CONTENT.has(role) || pointer) && !!name,
+        kind: "el",
+        role: pointerClickable && (!role || role === "img" || role === "cell") ? "clickable" : role,
+        name,
+        state: stateOf(el),
+        el,
+        interactive,
+        leafByName,
         children: [],
       };
-      into.children.push(n);
-      if (!n.leafByName) walk(el, n);
+
+      if (checkViewport && !leafByName) {
+        walk(el, n, elHasPointer, childInsideRealControl, false);
+        if (n.children.length > 0) {
+          into.children.push(n);
+        } else if (n.interactive || n.name) {
+          const r = rect ?? el.getBoundingClientRect();
+          if (!outsideViewport(r)) into.children.push(n);
+        }
+      } else {
+        into.children.push(n);
+        if (!leafByName) walk(el, n, elHasPointer, childInsideRealControl, false);
+      }
     }
   };
 
-  walk(rootNode, tree);
+  walk(rootNode, tree, rootHasPointer, rootInsideRealControl, false);
 
   const stats = { collapsed: 0, deduped: 0 };
   if (useCollapse) tree.children = collapseRuns(tree.children, stats);
   if (useDedup) dedupTree(tree, stats);
 
-  const { tree: text, count } = render(tree);
+  const { tree: text, count } = render(doc, tree);
+  const bounded = truncateTree(text, maxChars);
   return {
     url: baseHref,
     count,
-    tree: text,
+    tree: bounded.tree,
     applied: filter?.name ?? null,
     rootApplied: filter?.root && !rootMissing ? filter.root : null,
     dropped: { subtrees: droppedSubtrees, textLines: droppedText },
@@ -758,6 +1061,7 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
     collapsed: stats.collapsed,
     deduped: stats.deduped,
     rootMissing,
+    ...(bounded.truncated ? { truncated: true, totalChars: bounded.totalChars } : {}),
   };
 }
 
@@ -874,7 +1178,7 @@ function describeField(el: Element, ref: number, proxyRef: (el: Element) => numb
   const role = roleOf(el) || el.tagName.toLowerCase();
   const ctl = el as HTMLInputElement;
   const name = accessibleName(el) || clean(el.getAttribute("name") || ctl.id);
-  const parts: string[] = [`[${ref}] ${role} "${name}"`];
+  const parts: string[] = [`[${ref}] ${role} "${escapeName(name)}"`];
   const id = el.getAttribute("name") || ctl.id;
   if (id && !name.includes(id)) parts.push(`(${id})`);
 
@@ -921,9 +1225,9 @@ function describeField(el: Element, ref: number, proxyRef: (el: Element) => numb
 export function formReport(doc: Document, opts: { root?: Element } = {}): FormResult {
   const baseHref = doc.defaultView?.location?.href ?? doc.baseURI ?? "";
   const scope: ParentNode = opts.root ?? doc.body;
-  refMap = new Map();
-  let ref = 0;
-  const give = (el: Element) => { refMap.set(++ref, el); return ref; };
+  scanOverride = null;
+  const state = refStateFor(doc);
+  const give = (el: Element) => assignRefIn(doc, state, el);
 
   // Group controls by their form so a page with a search box and a signup form
   // reads as two blocks, not one interleaved list.
@@ -969,7 +1273,7 @@ export function formReport(doc: Document, opts: { root?: Element } = {}): FormRe
     for (const b of Array.from(submitScope.querySelectorAll(SUBMIT_SEL))) {
       if (!form && (b as HTMLButtonElement).form) continue;
       const btn = b as HTMLButtonElement;
-      lines.push(`  → submit [${give(b)}] "${accessibleName(b) || clean(b.textContent)}"${btn.disabled ? " *disabled" : ""}${isVisible(b) ? "" : " (hidden)"}`);
+      lines.push(`  → submit [${give(b)}] "${escapeName(accessibleName(b) || clean(b.textContent))}"${btn.disabled ? " *disabled" : ""}${isVisible(b) ? "" : " (hidden)"}`);
       if (btn.disabled && problems === before) {
         lines.push("    ⚠ submit is disabled but no field is flagged: the page validates in JS. Compare each value with its on-page hint (allowed characters, length), or find the validator in the page's scripts.");
       }

@@ -48,6 +48,21 @@ describe("sites", () => {
   test("two-part public suffixes are not treated as one site", () => {
     expect(siteOf("https://shop.example.co.uk/")).toBe("example.co.uk");
     expect(sameSite("https://a.co.uk/", "https://b.co.uk/")).toBe(false);
+    expect(siteOf("https://a.or.jp/")).toBe("a.or.jp");
+    expect(sameSite("https://a.or.jp/", "https://b.or.jp/")).toBe(false);
+    expect(siteOf("https://a.ne.jp/")).toBe("a.ne.jp");
+    expect(sameSite("https://a.ne.jp/", "https://b.ne.jp/")).toBe(false);
+    expect(sameSite("https://a.go.jp/", "https://b.go.jp/")).toBe(false);
+    expect(sameSite("https://a.me.uk/", "https://b.me.uk/")).toBe(false);
+    expect(sameSite("https://a.or.kr/", "https://b.or.kr/")).toBe(false);
+    expect(sameSite("https://a.id.au/", "https://b.id.au/")).toBe(false);
+  });
+  test("trailing-dot FQDNs resolve to the same registrable site", () => {
+    expect(siteOf("https://bank.example./")).toBe("bank.example");
+    expect(siteOf("https://mybank.com./login")).toBe("mybank.com");
+    expect(siteOf("https://sub.bank.example./")).toBe("bank.example");
+    expect(sameSite("https://bank.example./", "https://bank.example/")).toBe(true);
+    expect(siteOf("https://./")).toBe(null);
   });
   test("IPs, localhost and non-web addresses", () => {
     expect(siteOf("http://127.0.0.1:8080/")).toBe("127.0.0.1");
@@ -68,6 +83,37 @@ describe("download folder", () => {
     expect("error" in resolveSavePath("/etc/hosts", dir)).toBe(true);
     expect("error" in resolveSavePath(`${dir}/../other/x`, dir)).toBe(true);
     expect("error" in resolveSavePath(dir, dir)).toBe(true);
+  });
+  test("symlinks escaping the download folder are refused", () => {
+    const root = mkdtempSync(join(tmpdir(), "browsteer-dl-"));
+    try {
+      const dl = join(root, "downloads");
+      const outside = join(root, "outside");
+      mkdirSync(dl);
+      mkdirSync(outside);
+      writeFileSync(join(outside, "target.txt"), "secret");
+      writeFileSync(join(dl, "normal.txt"), "ok");
+
+      let linked = true;
+      try {
+        symlinkSync(outside, join(dl, "escape-dir"));
+        symlinkSync(join(outside, "target.txt"), join(dl, "escape-file.txt"));
+        symlinkSync(join(outside, "new.txt"), join(dl, "dangling-file.txt"));
+        symlinkSync(join(outside, "missing-dir"), join(dl, "dangling-dir"));
+      } catch { linked = false; }
+
+      expect(resolveSavePath("normal.txt", dl)).toEqual({ path: join(dl, "normal.txt") });
+      expect(resolveSavePath("fresh/sub/file.json", dl)).toEqual({ path: join(dl, "fresh", "sub", "file.json") });
+      if (linked) {
+        expect("error" in resolveSavePath("escape-dir/pwn.txt", dl)).toBe(true);
+        expect("error" in resolveSavePath("escape-dir/deep/pwn.txt", dl)).toBe(true);
+        expect("error" in resolveSavePath("escape-file.txt", dl)).toBe(true);
+        expect("error" in resolveSavePath("dangling-file.txt", dl)).toBe(true);
+        expect("error" in resolveSavePath("dangling-dir/pwn.txt", dl)).toBe(true);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -113,6 +159,12 @@ describe("shared hosting is not one site", () => {
     expect(sameSite("https://alice.github.io/", "https://evil.github.io/")).toBe(false);
     expect(sameSite("https://a.vercel.app/", "https://b.vercel.app/")).toBe(false);
     expect(sameSite("https://docs.alice.github.io/", "https://alice.github.io/")).toBe(true);
+    expect(siteOf("https://a.s3.amazonaws.com/key")).toBe("a.s3.amazonaws.com");
+    expect(sameSite("https://a.s3.amazonaws.com/", "https://b.s3.amazonaws.com/")).toBe(false);
+    expect(sameSite("https://a.storage.googleapis.com/", "https://b.storage.googleapis.com/")).toBe(false);
+    expect(sameSite("https://a.r2.dev/", "https://b.r2.dev/")).toBe(false);
+    expect(sameSite("https://a.hf.space/", "https://b.hf.space/")).toBe(false);
+    expect(sameSite("https://a.railway.app/", "https://b.railway.app/")).toBe(false);
   });
   test("an unset token matches nothing, not even an empty string", () => {
     expect(tokenMatches("", "")).toBe(false);

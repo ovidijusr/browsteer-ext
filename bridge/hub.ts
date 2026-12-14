@@ -30,7 +30,7 @@ const CALL_TIMEOUT_MS = 15_000;
 
 // Per-controller (per Claude session) state — pairings/pins don't leak across sessions.
 /** What a session remembers about one browser: its tab, and what it last saw there. Tab ids differ per browser. */
-interface TabState { pinnedTabId: number | null; lastUrl: string | null; autoPinned: boolean; noAutoPin: boolean; lastOpMayNavigate: boolean }
+interface TabState { pinnedTabId: number | null; lastUrl: string | null; lastTree: string | null; autoPinned: boolean; noAutoPin: boolean; lastOpMayNavigate: boolean }
 interface Controller {
   activeKey: string | null;
   /** Every browser this session paired with (key → its tab state while another one is active). */
@@ -39,12 +39,18 @@ interface Controller {
   autoPaired: Set<string>;
   pinnedTabId: number | null;
   lastUrl: string | null;
+  lastTree: string | null;
   autoPinned: boolean;      // we pinned it, the caller didn't
   noAutoPin: boolean;       // caller explicitly unpinned — don't re-pin behind their back
   lastOpMayNavigate: boolean; // the previous op could legitimately change the URL
   site: string | null;      // the site this session started on; it stays there (see siteCheck)
   /** Random id that groups this session's rows in the action log (Settings › Activity). */
   session: string;
+  /** alert()/confirm()/prompt() text seen during this session's ops; drained into this session's next reply only. */
+  dialogNotes: string[];
+  /** Per-session in-flight control op ids and cancellation requests. */
+  activeIds: Set<string>;
+  cancelledIds: Set<string>;
 }
 type SockData = { role: "extension" | "control" | null; key: string | null; ctl: Controller | null; peer: Peer; origin: string | null; extVersion: string | null; browserName: string | null; yolo: boolean };
 type Sock = ServerWebSocket<SockData>;
@@ -55,28 +61,38 @@ const controllers = new Set<Controller>();
 let TOKEN = "";
 const pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; sock: Sock }>();
 let seq = 0;
-// In-flight control ops and cancellation requests (cleaned up when each op finishes).
-const activeControlIds = new Set<string>();
-const cancelledIds = new Set<string>();
 type OpContext = {
   progress?: (done: number, total: number, message: string) => void;
   isCancelled?: () => boolean;
 };
-// alert()/confirm()/prompt() text the content script answered or saw; appended to the next reply.
-const dialogNotes: string[] = [];
 
 function newController(): Controller {
-  return { activeKey: null, paired: new Map(), autoPaired: new Set(), pinnedTabId: null, lastUrl: null, autoPinned: false, noAutoPin: false, lastOpMayNavigate: false, site: null, session: crypto.randomUUID().slice(0, 8) };
+  return {
+    activeKey: null,
+    paired: new Map(),
+    autoPaired: new Set(),
+    pinnedTabId: null,
+    lastUrl: null,
+    lastTree: null,
+    autoPinned: false,
+    noAutoPin: false,
+    lastOpMayNavigate: false,
+    site: null,
+    session: crypto.randomUUID().slice(0, 8),
+    dialogNotes: [],
+    activeIds: new Set(),
+    cancelledIds: new Set(),
+  };
 }
 
 // ── Several browsers in one session ──────────────────────────────────────────
 // A session can pair with more than one browser (say Edge and Firefox) to check the
 // same page in each. One is active at a time; the tab state of the others is kept
 // aside. The site lock is shared: every browser in the session stays on one site.
-const freshTab = (): TabState => ({ pinnedTabId: null, lastUrl: null, autoPinned: false, noAutoPin: false, lastOpMayNavigate: false });
+const freshTab = (): TabState => ({ pinnedTabId: null, lastUrl: null, lastTree: null, autoPinned: false, noAutoPin: false, lastOpMayNavigate: false });
 function switchTo(ctl: Controller, key: string): void {
   if (ctl.activeKey === key) return;
-  if (ctl.activeKey) ctl.paired.set(ctl.activeKey, { pinnedTabId: ctl.pinnedTabId, lastUrl: ctl.lastUrl, autoPinned: ctl.autoPinned, noAutoPin: ctl.noAutoPin, lastOpMayNavigate: ctl.lastOpMayNavigate });
+  if (ctl.activeKey) ctl.paired.set(ctl.activeKey, { pinnedTabId: ctl.pinnedTabId, lastUrl: ctl.lastUrl, lastTree: ctl.lastTree, autoPinned: ctl.autoPinned, noAutoPin: ctl.noAutoPin, lastOpMayNavigate: ctl.lastOpMayNavigate });
   Object.assign(ctl, ctl.paired.get(key) ?? freshTab());
   ctl.paired.set(key, null);
   ctl.activeKey = key;
@@ -211,7 +227,17 @@ function callExtension(ctl: Controller, op: string, params: Record<string, unkno
   const sendParams = ctl.site && siteLockOn(ctl) ? { ...pinned, lockSite: ctl.site } : pinned;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => { pending.delete(id); reject(new Error(`Extension timed out after ${timeoutMs}ms on '${op}'. If the page opened a confirm()/prompt() box it is waiting for an answer: answer it in the browser, or call browser_dialogs({confirm:"accept"|"dismiss"}) and redo the action.`)); }, timeoutMs);
-    pending.set(id, { resolve: (r: any) => { const refuse = siteCheck(ctl, op, r?.url); refuse ? reject(new Error(refuse)) : resolve(r); }, reject, timer, sock });
+    pending.set(id, {
+      resolve: (r: any) => {
+        const refuse = siteCheck(ctl, op, r?.url);
+        if (refuse) { reject(new Error(refuse)); return; }
+        if (Array.isArray(r?._dialogs) && r._dialogs.length) ctl.dialogNotes.push(...r._dialogs);
+        resolve(r);
+      },
+      reject,
+      timer,
+      sock,
+    });
     sock.send(JSON.stringify({ id, op, params: sendParams }));
   });
 }
@@ -255,7 +281,11 @@ async function jevSnapshot(ctl: Controller, withText: boolean): Promise<any> {
       const r = await callExtension(ctl, "snapshot", { interactiveOnly: !withText, filters: listFilters(), chrome: true, collapse: false, dedup: true });
       logAction({ tab_url: r.url, tool: "snapshot", ok: true, element_count: r.count, value: "jev" });
       return r;
-    } catch (e) { lastErr = e; await Bun.sleep(700); }
+    } catch (e: any) {
+      if (REFUSAL.test(String(e?.message ?? e))) throw e;
+      lastErr = e;
+      await Bun.sleep(700);
+    }
   }
   throw lastErr;
 }
@@ -284,8 +314,9 @@ const providerLine = (r: { provider: string; model: string; calibrated: boolean 
 // that never reacts (dead click) still returns at NOREACT_MS.
 const QUIET_MS = 60, POLL_MS = 40, NOREACT_MS = 500;
 async function settledClick(ctl: Controller, ref: number | { x: number; y: number }, maxMs = 1500, confirm = true): Promise<any> {
-  const r = await callExtension(ctl, "click", { ...(typeof ref === "number" ? { ref } : ref), confirm });
+  const r = await callExtension(ctl, "click", { ...(typeof ref === "number" ? { ref } : ref), confirm, settleMs: maxMs });
   ctl.lastOpMayNavigate = true;
+  if (r?.settled) return r;
   if (!r?.pulse) { await Bun.sleep(600); return { ...r, settled: { settledMs: 600, urlChanged: false, unloading: false, fallback: true } }; } // old content script
   const t0 = performance.now(); const startUrl = r.url;
   let last = r.mutations as number, lastChange = 0, unloading = false, url = startUrl, reacted = false;
@@ -300,7 +331,7 @@ async function settledClick(ctl: Controller, ref: number | { x: number; y: numbe
     if (reacted && performance.now() - lastChange >= QUIET_MS) break;
     if (!reacted && performance.now() - t0 >= NOREACT_MS) break;
   }
-  return { url, hit: r.hit, el: r.el, settled: { settledMs: Math.round(performance.now() - t0), urlChanged: url !== startUrl, unloading, reacted } };
+  return { url, hit: r.hit, el: r.el, tabId: r.tabId, settled: { settledMs: Math.round(performance.now() - t0), urlChanged: url !== startUrl, unloading, reacted } };
 }
 const fmtSettle = (r: any) => r?.settled ? ` settled ${r.settled.settledMs} ms${r.settled.unloading ? ", full navigation" : r.settled.urlChanged ? ", URL changed" : ""}` : "";
 // A click the page ignored is the moment to escalate — say so once, cheaply, instead
@@ -329,7 +360,6 @@ function execOp(ctl: Controller, op: string, p: any, ctx?: OpContext): Promise<R
   return actionContext.run(whoFor(ctl), () => execQueued(ctl, op, p, ctx));
 }
 async function execQueued(ctl: Controller, op: string, p: any, ctx?: OpContext): Promise<Res> {
-  if (ctl.paired.size < 2 && !p?.browser && op !== "compare") return execRouted(ctl, op, p, ctx);
   const prev = queues.get(ctl) ?? Promise.resolve();
   const run = prev.then(() => execRouted(ctl, op, p, ctx), () => execRouted(ctl, op, p, ctx));
   queues.set(ctl, run.catch(() => {}));
@@ -468,15 +498,56 @@ async function compare(ctl: Controller, p: any, ctx?: OpContext): Promise<Res> {
     return fail(`compare needs two or more paired browsers. Paired in this session: ${list}. Ask the user for the other browser's key and call browser_pair({ key }).`);
   }
   const t0 = performance.now();
-  const back = ctl.activeKey;
-  const rows: CompareRow[] = [];
-  try {
-    for (const key of keys) {
-      if (ctx?.isCancelled?.()) return fail("Cancelled.");
-      switchTo(ctl, key);
-      rows.push(await compareOne(ctl, key, steps, check, p.continue === true, ctx));
+  if (ctx?.isCancelled?.()) return fail("Cancelled.");
+  const getTabState = (key: string): TabState => {
+    if (ctl.activeKey === key) {
+      return {
+        pinnedTabId: ctl.pinnedTabId,
+        lastUrl: ctl.lastUrl,
+        lastTree: ctl.lastTree,
+        autoPinned: ctl.autoPinned,
+        noAutoPin: ctl.noAutoPin,
+        lastOpMayNavigate: ctl.lastOpMayNavigate,
+      };
     }
-  } finally { if (back) switchTo(ctl, back); }
+    const saved = ctl.paired.get(key);
+    return saved ? { ...saved } : freshTab();
+  };
+  const clones = keys.map((key) => {
+    const tab = getTabState(key);
+    const clone: Controller = {
+      activeKey: key,
+      paired: new Map([[key, null]]),
+      autoPaired: new Set(ctl.autoPaired.has(key) ? [key] : []),
+      ...tab,
+      site: ctl.site,
+      session: ctl.session,
+      dialogNotes: [],
+      activeIds: ctl.activeIds,
+      cancelledIds: ctl.cancelledIds,
+    };
+    return { key, clone };
+  });
+  const rows: CompareRow[] = await Promise.all(
+    clones.map(({ key, clone }) =>
+      actionContext.run(whoFor(clone), () => compareOne(clone, key, steps, check, p.continue === true, ctx)),
+    ),
+  );
+  for (const { key, clone } of clones) {
+    const tab: TabState = {
+      pinnedTabId: clone.pinnedTabId,
+      lastUrl: clone.lastUrl,
+      lastTree: clone.lastTree,
+      autoPinned: clone.autoPinned,
+      noAutoPin: clone.noAutoPin,
+      lastOpMayNavigate: clone.lastOpMayNavigate,
+    };
+    if (ctl.activeKey === key) Object.assign(ctl, tab);
+    else if (ctl.paired.has(key)) ctl.paired.set(key, tab);
+    if (!ctl.site && clone.site) ctl.site = clone.site;
+    if (clone.dialogNotes.length) ctl.dialogNotes.push(...clone.dialogNotes);
+  }
+  if (ctx?.isCancelled?.()) return fail("Cancelled.");
 
   // Short labels: the browser's name, or its key (or index for keyless YOLO) when two share a name.
   const nameOf = (k: string) => browsers.get(k)?.data.browserName ?? (ctl.autoPaired.has(k) ? "browser" : k);
@@ -524,9 +595,82 @@ function elDetail(r: any): { el: { role: string; name: string } } | undefined {
   return { el: { role: el.role.slice(0, 20), name: el.name.slice(0, 80) } };
 }
 
-/** Inline snapshot helper for navigate / tab open / wait_for. */
-async function inlineSnapshot(ctl: Controller, mode: unknown): Promise<string> {
-  if (mode !== "interactive" && mode !== "full") return "";
+/** Compact line-level diff between two snapshot trees; falls back to full tree on URL change or large delta. */
+function diffTrees(prev: string | null, next: string, urlChanged: boolean): string {
+  if (!prev || urlChanged) return `\n\nSnapshot:\n${next}`;
+  const prevLines = prev.split("\n").map((l) => l.trim()).filter(Boolean);
+  const nextLines = next.split("\n").map((l) => l.trim()).filter(Boolean);
+  let head = 0;
+  const minLen = Math.min(prevLines.length, nextLines.length);
+  while (head < minLen && prevLines[head] === nextLines[head]) head++;
+  let tail = 0;
+  while (
+    tail < minLen - head &&
+    prevLines[prevLines.length - 1 - tail] === nextLines[nextLines.length - 1 - tail]
+  ) {
+    tail++;
+  }
+  const a = prevLines.slice(head, prevLines.length - tail);
+  const b = nextLines.slice(head, nextLines.length - tail);
+  if (!a.length && !b.length) return "\n(No DOM changes.)";
+
+  const diffLines: string[] = [];
+  let added = 0;
+  let removed = 0;
+  if (a.length * b.length <= 250_000) {
+    const m = a.length;
+    const n = b.length;
+    const dp = new Int32Array((m + 1) * (n + 1));
+    const stride = n + 1;
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i * stride + j] = a[i] === b[j]
+          ? dp[(i + 1) * stride + (j + 1)] + 1
+          : Math.max(dp[(i + 1) * stride + j], dp[i * stride + (j + 1)]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (a[i] === b[j]) {
+        i++;
+        j++;
+      } else if (dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
+        diffLines.push(`- ${a[i++]}`);
+        removed++;
+      } else {
+        diffLines.push(`+ ${b[j++]}`);
+        added++;
+      }
+    }
+    while (i < m) { diffLines.push(`- ${a[i++]}`); removed++; }
+    while (j < n) { diffLines.push(`+ ${b[j++]}`); added++; }
+  } else {
+    const bCounts = new Map<string, number>();
+    for (const line of b) bCounts.set(line, (bCounts.get(line) ?? 0) + 1);
+    const aCounts = new Map<string, number>();
+    for (const line of a) aCounts.set(line, (aCounts.get(line) ?? 0) + 1);
+    for (const line of a) {
+      const rem = bCounts.get(line) ?? 0;
+      if (rem > 0) bCounts.set(line, rem - 1);
+      else { diffLines.push(`- ${line}`); removed++; }
+    }
+    for (const line of b) {
+      const rem = aCounts.get(line) ?? 0;
+      if (rem > 0) aCounts.set(line, rem - 1);
+      else { diffLines.push(`+ ${line}`); added++; }
+    }
+  }
+  if (!diffLines.length) return "\n(No DOM changes.)";
+  if (diffLines.length > 60 || (nextLines.length > 0 && diffLines.length > nextLines.length * 0.5)) {
+    return `\n\nSnapshot:\n${next}`;
+  }
+  return `\n\nΔ (${added} added, ${removed} removed):\n${diffLines.join("\n")}`;
+}
+
+/** Inline snapshot helper for navigate / tab open / wait_for / click / select / press / upload. */
+async function inlineSnapshot(ctl: Controller, mode: unknown, prevUrl?: string | null): Promise<string> {
+  if (mode !== "diff" && mode !== "interactive" && mode !== "full") return "";
   try {
     const sn = await callExtension(ctl, "snapshot", {
       interactiveOnly: mode === "interactive",
@@ -535,8 +679,14 @@ async function inlineSnapshot(ctl: Controller, mode: unknown): Promise<string> {
       collapse: true,
       dedup: true,
     });
+    const tree = String(sn.tree ?? "");
+    const priorUrl = prevUrl !== undefined ? prevUrl : ctl.lastUrl;
+    const urlChanged = Boolean(sn?.url && priorUrl && sn.url !== priorUrl);
+    const prevTree = ctl.lastTree;
+    ctl.lastTree = tree;
     if (sn?.url) ctl.lastUrl = sn.url;
-    return `\n\nSnapshot (${mode}, ${sn.count} refs):\n${sn.tree}`;
+    if (mode === "diff") return diffTrees(prevTree, tree, urlChanged);
+    return `\n\nSnapshot (${mode}, ${sn.count} refs):\n${tree}`;
   } catch (e: any) {
     return `\n⚠ Snapshot failed: ${e?.message ?? e}`;
   }
@@ -563,10 +713,15 @@ function applyExtract(text: string, extract?: string): string | null {
     return typeof cur === "object" && cur !== null ? JSON.stringify(cur) : String(cur);
   }
   const pat = extract.startsWith("regex:") ? extract.slice(6) : extract;
+  if (pat.length > 200) return "(invalid regex: pattern exceeds 200 chars)";
   let re: RegExp;
   try { re = new RegExp(pat, "m"); } catch (e: any) { return `(invalid regex: ${e?.message ?? e})`; }
-  const m = re.exec(text);
-  return m ? (m[1] ?? m[0]) : "(no match)";
+  try {
+    const m = re.exec(text);
+    return m ? (m[1] ?? m[0]) : "(no match)";
+  } catch (e: any) {
+    return `(invalid regex: ${e?.message ?? e})`;
+  }
 }
 
 function extFromContentType(ct?: string): string {
@@ -614,8 +769,50 @@ type BatchEntry = {
   label: string;
 };
 
+const isWaitOrNavStep = (next: any): boolean =>
+  Boolean(next && typeof next === "object" && ((next.waitFor && typeof next.waitFor === "object") || typeof next.navigate === "string"));
+
+/** Validate a single `do` step upfront before executing step 1. Returns error string or null. */
+function validateDoStep(st: any, idx: number): string | null {
+  if (!st || typeof st !== "object" || Array.isArray(st)) {
+    return `do: step ${idx + 1} has no verb (find/fillForm/fill/select/click/press/read/form/upload/waitFor/navigate/pursue/wait): ${JSON.stringify(st)}`;
+  }
+  if (st.fillForm !== undefined) {
+    if (!st.fillForm || typeof st.fillForm !== "object" || Array.isArray(st.fillForm) || !Object.keys(st.fillForm).length) {
+      return `do: step ${idx + 1} fillForm must be a non-empty object mapping ref numbers to values.`;
+    }
+    const keys = Object.keys(st.fillForm);
+    for (const k of keys) {
+      if (k.trim() === "" || !Number.isInteger(Number(k))) {
+        return `do: step ${idx + 1} fillForm key ${JSON.stringify(k)} is not an integer ref.`;
+      }
+    }
+    if (keys.length > 50) return `do: step ${idx + 1} fillForm exceeds max 50 fields.`;
+    return null;
+  }
+  const hasVerb =
+    typeof st.find === "string" ||
+    (typeof st.ref === "number" && typeof st.fill === "string") ||
+    (typeof st.ref === "number" && typeof st.select === "string") ||
+    typeof st.click === "number" ||
+    Boolean(st.click && typeof st.click === "object" && typeof st.click.x === "number" && typeof st.click.y === "number") ||
+    typeof st.press === "string" ||
+    typeof st.read === "number" ||
+    st.form === true ||
+    typeof st.form === "number" ||
+    Boolean(st.upload && typeof st.upload === "object") ||
+    Boolean(st.waitFor && typeof st.waitFor === "object") ||
+    typeof st.navigate === "string" ||
+    typeof st.pursue === "string" ||
+    typeof st.wait === "number";
+  if (!hasVerb) {
+    return `do: step ${idx + 1} has no verb (find/fillForm/fill/select/click/press/read/form/upload/waitFor/navigate/pursue/wait): ${JSON.stringify(st)}`;
+  }
+  return null;
+}
+
 /** Convert a pure-DOM `do` step into content-script `batch` step(s), or null if non-batchable. */
-function toBatchSteps(st: any): BatchEntry[] | null {
+function toBatchSteps(st: any, next?: any): BatchEntry[] | null {
   if (!st || typeof st !== "object") return null;
   if (typeof st.find === "string") return null;
   if (st.fillForm && typeof st.fillForm === "object" && !Array.isArray(st.fillForm)) {
@@ -624,7 +821,7 @@ function toBatchSteps(st: any): BatchEntry[] | null {
     const out: BatchEntry[] = [];
     for (const [k, v] of entries) {
       const ref = Number(k);
-      if (!Number.isInteger(ref)) return null;
+      if (k.trim() === "" || !Number.isInteger(ref)) return null;
       const val = String(v);
       out.push(st.type
         ? { step: { op: "type", ref, value: val, commit: st.commit }, label: `type [${ref}] ← ${redact(val)}` }
@@ -643,13 +840,14 @@ function toBatchSteps(st: any): BatchEntry[] | null {
   if (typeof st.read === "number") {
     return [{ step: { op: "read", ref: st.read }, label: `read [${st.read}]` }];
   }
-  if (typeof st.press === "string" && st.settle === 0) {
+  const zeroSettle = st.settle === 0 || (st.settle === undefined && isWaitOrNavStep(next));
+  if (typeof st.press === "string" && zeroSettle) {
     return [{ step: { op: "press", key: st.press, ref: typeof st.ref === "number" ? st.ref : undefined, confirm: st.confirm === true }, label: `press ${st.press}${typeof st.ref === "number" ? ` [${st.ref}]` : ""}` }];
   }
-  if (st.settle === 0 && typeof st.click === "number") {
+  if (zeroSettle && typeof st.click === "number") {
     return [{ step: { op: "click", ref: st.click, confirm: st.confirm === true }, label: `click [${st.click}]` }];
   }
-  if (st.settle === 0 && st.click && typeof st.click === "object" && typeof st.click.x === "number" && typeof st.click.y === "number") {
+  if (zeroSettle && st.click && typeof st.click === "object" && typeof st.click.x === "number" && typeof st.click.y === "number") {
     return [{ step: { op: "click", x: st.click.x, y: st.click.y, confirm: st.confirm === true }, label: `click (${st.click.x}, ${st.click.y})` }];
   }
   return null;
@@ -719,9 +917,11 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
         const r = await callExtension(ctl, "snapshot", {
           interactiveOnly: p.interactiveOnly ?? false, filters: p.filters === false ? [] : filters,
           chrome: p.chrome ?? !p.raw, collapse: p.collapse ?? !p.raw, dedup: p.dedup ?? !p.raw,
+          maxChars: p.maxChars, viewportOnly: p.viewportOnly === true,
         });
         const refuse = driftRefusal(ctl, "snapshot", r.url, prevMayNavigate);
         if (refuse) { logAction({ tab_url: r.url, tool: "snapshot", ok: false, error: "drift refused" }); return fail(refuse); }
+        ctl.lastTree = typeof r.tree === "string" ? r.tree : null;
         logAction({ tab_url: r.url, tool: "snapshot", ok: true, element_count: r.count });
         let header = `URL: ${r.url}\nActionable: ${r.count}`;
         const saved: string[] = [];
@@ -772,11 +972,16 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
       if (target == null) return fail("click: pass a ref, or x and y (viewport px from browser_scan).");
       // browser_click is the one path with no judge in front of it, so the page-side
       // name check applies unless the caller states the user confirmed (confirm:true).
+      const prevUrl = ctl.lastUrl;
       const confirm = p.confirm === true;
       const r = p.settle === 0 ? await callExtension(ctl, "click", { ...(typeof target === "number" ? { ref: target } : target), confirm }) : await settledClick(ctl, target, p.settle ?? 800, confirm);
       const what = typeof target === "number" ? `[${target}]` : `(${target.x}, ${target.y})${r?.hit ? ` → ${r.hit}` : ""}`;
       logAction({ tab_url: r?.url, tool: "click", ref: typeof target === "number" ? target : null, value: typeof target === "number" ? undefined : `${target.x},${target.y}`, ok: true, detail: elDetail(r) });
-      return ok(`Clicked ${what}.${fmtSettle(r)} Re-snapshot to see the result.${deadClickHint(r)}${maybeAutoPin(ctl, r?.tabId)}${noteUrl(ctl, r?.url)}`);
+      const pin = maybeAutoPin(ctl, r?.tabId);
+      const urlNote = noteUrl(ctl, r?.url);
+      const hasSnap = p.snapshot === "diff" || p.snapshot === "interactive" || p.snapshot === "full";
+      const snap = hasSnap ? await inlineSnapshot(ctl, p.snapshot, prevUrl) : "";
+      return ok(`Clicked ${what}.${fmtSettle(r)}${hasSnap ? "" : " Re-snapshot to see the result."}${deadClickHint(r)}${pin}${urlNote}${snap}`);
     } catch (e: any) { logAction({ tool: "click", ref: p.ref ?? null, ok: false, error: e.message }); return fail(e.message); }
     case "fill": try {
       if (p.type) {
@@ -812,13 +1017,25 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
       const files = found as { path: string; name: string; size: number; type: string }[];
       const total = files.reduce((n, f) => n + f.size, 0);
       if (total > UPLOAD_MAX_BYTES) return fail(`upload: ${(total / 1048576).toFixed(1)} MB in all; the limit is ${UPLOAD_MAX_BYTES / 1048576} MB.`);
+      const prevUrl = ctl.lastUrl;
       const r = await callExtension(ctl, "upload", { ref: p.ref, files: files.map((f) => ({ name: f.name, type: f.type, b64: readFileSync(f.path).toString("base64") })) });
       const list = files.map((f) => `${f.name} (${f.size < 1024 ? `${f.size} B` : `${Math.round(f.size / 1024)} KB`})`).join(", ");
       // The log keeps names and sizes, never contents.
       logAction({ tab_url: r?.url, tool: "upload", ref: p.ref, value: list, ok: true, detail: { how: r.how } });
-      return ok(`Uploaded ${list} to [${p.ref}] (${r.how}). Re-snapshot to see what the page did with it.${maybeAutoPin(ctl, r?.tabId)}${noteUrl(ctl, r?.url)}`);
+      const pin = maybeAutoPin(ctl, r?.tabId);
+      const urlNote = noteUrl(ctl, r?.url);
+      const hasSnap = p.snapshot === "diff" || p.snapshot === "interactive" || p.snapshot === "full";
+      const snap = hasSnap ? await inlineSnapshot(ctl, p.snapshot, prevUrl) : "";
+      return ok(`Uploaded ${list} to [${p.ref}] (${r.how}).${hasSnap ? "" : " Re-snapshot to see what the page did with it."}${pin}${urlNote}${snap}`);
     } catch (e: any) { logAction({ tool: "upload", ref: p.ref ?? null, ok: false, error: e.message }); return fail(e.message); }
-    case "select": try { const r = await callExtension(ctl, "select", { ref: p.ref, value: p.value }); logAction({ tab_url: r?.url, tool: "select", ref: p.ref, value: p.value, ok: true, detail: elDetail(r) }); return ok(`Selected "${r.selected}" in [${p.ref}].${noteUrl(ctl, r?.url)}`); } catch (e: any) { logAction({ tool: "select", ref: p.ref, value: p.value, ok: false, error: e.message }); return fail(e.message); }
+    case "select": try {
+      const prevUrl = ctl.lastUrl;
+      const r = await callExtension(ctl, "select", { ref: p.ref, value: p.value });
+      logAction({ tab_url: r?.url, tool: "select", ref: p.ref, value: p.value, ok: true, detail: elDetail(r) });
+      const urlNote = noteUrl(ctl, r?.url);
+      const snap = await inlineSnapshot(ctl, p.snapshot, prevUrl);
+      return ok(`Selected "${r.selected}" in [${p.ref}].${urlNote}${snap}`);
+    } catch (e: any) { logAction({ tool: "select", ref: p.ref, value: p.value, ok: false, error: e.message }); return fail(e.message); }
     case "options": try { const r = await callExtension(ctl, "options", { ref: p.ref }); logAction({ tool: "options", ref: p.ref, ok: true }); return ok(r.options.join("\n")); } catch (e: any) { return fail(e.message); }
     case "read": try { const r = await callExtension(ctl, "read", { ref: p.ref }); logAction({ tab_url: r?.url, tool: "read", ref: p.ref, ok: true }); return ok(r.text ?? ""); } catch (e: any) { logAction({ tool: "read", ref: p.ref, ok: false, error: e.message }); return fail(e.message); }
     case "navigate":
@@ -827,13 +1044,15 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
         return fail(lockMessage(ctl.site, siteOf(p.url) ?? String(p.url)).replace("and this tab is on", "and that address is on"));
       }
       try {
+        const prevUrl = ctl.lastUrl;
         const navTimeout = p.timeoutMs != null ? Math.min(Math.max(Number(p.timeoutMs) || 8_000, 100), 30_000) + 5_000 : CALL_TIMEOUT_MS;
         const r = await callExtension(ctl, "navigate", { url: p.url, wait: p.wait !== false, timeoutMs: p.timeoutMs }, Math.max(CALL_TIMEOUT_MS, navTimeout));
+        if (p.url !== prevUrl) ctl.lastTree = null;
         ctl.lastUrl = p.url;
         logAction({ tab_url: p.url, tool: "navigate", ok: true });
         const pin = maybeAutoPin(ctl, r?.tabId);
         if (p.snapshot === "interactive" || p.snapshot === "full") {
-          const snap = await inlineSnapshot(ctl, p.snapshot);
+          const snap = await inlineSnapshot(ctl, p.snapshot, prevUrl);
           return ok(`Navigated to ${p.url}.${pin}${snap}`);
         }
         return ok(`Navigated to ${p.url}. Re-snapshot to see the page.${pin}`);
@@ -855,14 +1074,17 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
         text: p.text, textGone: p.textGone, selector: p.selector, selectorGone: p.selectorGone,
         enabled: p.enabled, urlIncludes: p.urlIncludes, networkIdleMs: p.networkIdleMs, timeoutMs,
       }, timeoutMs + 5_000);
+      const prevUrl = ctl.lastUrl;
       const pin = maybeAutoPin(ctl, r?.tabId);
       const urlNote = noteUrl(ctl, r?.url);
       logAction({ tab_url: r?.url ?? ctl.lastUrl, tool: "wait_for", ok: true });
-      const snap = await inlineSnapshot(ctl, p.snapshot);
+      const snap = await inlineSnapshot(ctl, p.snapshot, prevUrl);
       return ok(`Matched in ${r.waitedMs ?? 0} ms (${r.url ?? ctl.lastUrl ?? ""}).${pin}${urlNote}${snap}`);
     } catch (e: any) { logAction({ tool: "wait_for", ok: false, error: e.message }); return fail(e.message); }
     case "html": try {
-      const r = await callExtension(ctl, "html", { ref: p.ref, clean: p.clean ?? true, up: p.up ?? 0, offset: p.offset ?? 0, maxBytes: p.maxBytes ?? 50_000 });
+      const rawMaxBytes = Number(p.maxBytes ?? 50_000);
+      const maxBytes = Math.min(Number.isFinite(rawMaxBytes) ? rawMaxBytes : 50_000, 500_000);
+      const r = await callExtension(ctl, "html", { ref: p.ref, clean: p.clean ?? true, up: p.up ?? 0, offset: p.offset ?? 0, maxBytes });
       const refuse = driftRefusal(ctl, "html", r?.url, prevMayNavigate);
       if (refuse) { logAction({ tab_url: r?.url, tool: "html", ok: false, error: "drift refused" }); return fail(refuse); }
       logAction({ tab_url: r?.url, tool: "html", ref: p.ref ?? null, ok: true });
@@ -879,7 +1101,7 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
         const openTimeout = p.timeoutMs != null ? Math.min(Math.max(Number(p.timeoutMs) || 8_000, 100), 30_000) + 5_000 : CALL_TIMEOUT_MS;
         const r = await callExtension(ctl, "openTab", { url: p.url ?? "about:blank", background: p.background === true, wait: p.wait !== false, timeoutMs: p.timeoutMs }, Math.max(CALL_TIMEOUT_MS, openTimeout));
         // Later calls act in the new tab: that is almost always why it was opened.
-        ctl.pinnedTabId = r.tabId; ctl.autoPinned = false; ctl.noAutoPin = false; ctl.lastUrl = null;
+        ctl.pinnedTabId = r.tabId; ctl.autoPinned = false; ctl.noAutoPin = false; ctl.lastUrl = null; ctl.lastTree = null;
         logAction({ tab_url: p.url ?? null, tool: "tab", value: "open", ok: true });
         if (p.snapshot === "interactive" || p.snapshot === "full") {
           const snap = await inlineSnapshot(ctl, p.snapshot);
@@ -890,8 +1112,8 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
       if (action === "close" || action === "focus") {
         if (p.tabId == null) return fail(`browser_tab ${action}: pass tabId (from browser_tabs).`);
         const r = await callExtension(ctl, action === "close" ? "closeTab" : "focusTab", { tabId: p.tabId });
-        if (action === "close" && ctl.pinnedTabId === p.tabId) { ctl.pinnedTabId = null; ctl.autoPinned = false; ctl.lastUrl = null; }
-        if (action === "focus") { ctl.pinnedTabId = p.tabId; ctl.autoPinned = false; ctl.noAutoPin = false; ctl.lastUrl = null; }
+        if (action === "close" && ctl.pinnedTabId === p.tabId) { ctl.pinnedTabId = null; ctl.autoPinned = false; ctl.lastUrl = null; ctl.lastTree = null; }
+        if (action === "focus") { ctl.pinnedTabId = p.tabId; ctl.autoPinned = false; ctl.noAutoPin = false; ctl.lastUrl = null; ctl.lastTree = null; }
         logAction({ tab_url: r?.url ?? null, tool: "tab", value: action, ok: true });
         return ok(action === "close" ? `Closed tab ${p.tabId} (${r?.title ?? r?.url ?? ""}).` : `Switched to tab ${p.tabId} (${r?.title ?? r?.url ?? ""}) and pinned to it.`);
       }
@@ -900,12 +1122,19 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
     case "pin":
       if (p.tabId == null) {
         // Explicit unpin is a decision — don't quietly auto-pin again afterwards.
-        ctl.pinnedTabId = null; ctl.autoPinned = false; ctl.noAutoPin = true; ctl.lastUrl = null;
+        ctl.pinnedTabId = null; ctl.autoPinned = false; ctl.noAutoPin = true; ctl.lastUrl = null; ctl.lastTree = null;
         return ok("Unpinned — actions follow the active tab, and auto-pinning stays off for this session.");
       }
-      ctl.pinnedTabId = p.tabId; ctl.autoPinned = false; ctl.noAutoPin = false; ctl.lastUrl = null;
+      ctl.pinnedTabId = p.tabId; ctl.autoPinned = false; ctl.noAutoPin = false; ctl.lastUrl = null; ctl.lastTree = null;
       return ok(`Pinned to tab ${p.tabId}. Actions target it regardless of focus.`);
-    case "press": try { const r = await callExtension(ctl, "press", { key: p.key, ref: p.ref, confirm: p.confirm === true }); logAction({ tab_url: r?.url, tool: "press", value: p.key, ref: p.ref ?? null, ok: true }); return ok(`Pressed ${p.key}.${noteUrl(ctl, r?.url)}`); } catch (e: any) { logAction({ tool: "press", value: p.key, ref: p.ref ?? null, ok: false, error: e.message }); return fail(e.message); }
+    case "press": try {
+      const prevUrl = ctl.lastUrl;
+      const r = await callExtension(ctl, "press", { key: p.key, ref: p.ref, confirm: p.confirm === true });
+      logAction({ tab_url: r?.url, tool: "press", value: p.key, ref: p.ref ?? null, ok: true });
+      const urlNote = noteUrl(ctl, r?.url);
+      const snap = await inlineSnapshot(ctl, p.snapshot, prevUrl);
+      return ok(`Pressed ${p.key}.${urlNote}${snap}`);
+    } catch (e: any) { logAction({ tool: "press", value: p.key, ref: p.ref ?? null, ok: false, error: e.message }); return fail(e.message); }
     case "pick": try {
       const r = await callExtension(ctl, "pick", {}, 120_000);
       if (r?.cancelled) return ok("Pick cancelled (Esc).");
@@ -958,8 +1187,18 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
           normalized.push({ url, method, headers, body: entry.body ?? p.body, savePath, needsExt });
         }
         const t0 = performance.now();
+        const rawBatchMax = Number(p.maxBytes ?? 50_000);
+        const maxItemBytes = Math.min(Number.isFinite(rawBatchMax) ? rawBatchMax : 50_000, 100_000);
+        const allInlineNoExtract = !p.extract && normalized.every((it) => !it.savePath);
         const r = await callExtension(ctl, "fetchBatch", {
-          items: normalized.map((it) => ({ url: it.url, headers: it.headers, method: it.method, body: it.body })),
+          items: normalized.map((it) => ({
+            url: it.url,
+            headers: it.headers,
+            method: it.method,
+            body: it.body,
+            ...(!it.savePath && !p.extract ? { maxItemBytes } : {}),
+          })),
+          ...(allInlineNoExtract ? { maxItemBytes } : {}),
           concurrency: p.concurrency ?? 6,
           followRedirects: cfg.fetchAnySite,
         }, 120_000);
@@ -1180,6 +1419,10 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
     case "do": {
       const steps: any[] = Array.isArray(p.steps) ? p.steps : [];
       if (!steps.length || steps.length > 50) return fail("do: pass `steps` (1–50), e.g. [{fillForm:{'1':'a@b.c','2':'pw'}}, {click:3}, {waitFor:{text:'Welcome'}}].");
+      for (let i = 0; i < steps.length; i++) {
+        const err = validateDoStep(steps[i], i);
+        if (err) return fail(err);
+      }
       const sanitizeStep = (x: any) => {
         if (!x || typeof x !== "object") return x;
         let out = x;
@@ -1199,17 +1442,9 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
       for (let i = 0; i < steps.length; i++) {
         if (ctx?.isCancelled?.()) { cancelled = true; break; }
         const st = steps[i];
-        if (st?.fillForm !== undefined) {
-          if (!st.fillForm || typeof st.fillForm !== "object" || Array.isArray(st.fillForm) || !Object.keys(st.fillForm).length) {
-            return fail(`do: step ${i + 1} fillForm must be a non-empty object mapping ref numbers to values.`);
-          }
-          for (const k of Object.keys(st.fillForm)) {
-            if (!Number.isInteger(Number(k))) return fail(`do: step ${i + 1} fillForm key ${JSON.stringify(k)} is not an integer ref.`);
-          }
-          if (Object.keys(st.fillForm).length > 50) return fail(`do: step ${i + 1} fillForm exceeds max 50 fields.`);
-        }
+        const nextSt = steps[i + 1];
         // Coalesce fillForm or 2+ consecutive pure-DOM steps into one content-script `batch` call.
-        const b0 = toBatchSteps(st);
+        const b0 = toBatchSteps(st, nextSt);
         if (b0 !== null) {
           const runEntries: BatchEntry[] = [...b0];
           const runSpans: { stepIdx: number; start: number; count: number; isFillForm: boolean; labels: string[] }[] = [
@@ -1217,7 +1452,7 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
           ];
           let end = i + 1;
           while (end < steps.length) {
-            const bn = toBatchSteps(steps[end]);
+            const bn = toBatchSteps(steps[end], steps[end + 1]);
             if (bn === null || runEntries.length + bn.length > 50) break;
             runSpans.push({ stepIdx: end, start: runEntries.length, count: bn.length, isFillForm: Boolean(steps[end].fillForm), labels: bn.map((e) => e.label) });
             runEntries.push(...bn);
@@ -1230,7 +1465,7 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
             if (runEntries.some((e) => e.step.op !== "read")) ctl.lastOpMayNavigate = true;
             let r: any;
             try {
-              r = await callExtension(ctl, "batch", { steps: runEntries.map((e) => e.step) });
+              r = await callExtension(ctl, "batch", { steps: runEntries.map((e) => e.step), continueOnError: p.continue === true });
             } catch (e: any) {
               const ms = Math.round(performance.now() - ts);
               const errMsg = String(e?.message ?? e);
@@ -1244,25 +1479,44 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
               continue;
             }
             const ms = Math.round(performance.now() - ts);
-            if (r?.url) { lastUrl = r.url; noteUrl(ctl, r.url); }
+            maybeAutoPin(ctl, r?.tabId);
+            if (r?.url) { lastUrl = r.url; ctl.lastUrl = r.url; }
+            else if (ctl.lastUrl) lastUrl = ctl.lastUrl;
             const results: any[] = Array.isArray(r?.results) ? r.results : [];
             let nextI = end - 1;
+            let hadBatchErr = false;
             for (const span of runSpans) {
               const subRes = results.slice(span.start, span.start + span.count);
-              if (!subRes.length) break;
+              if (!subRes.length) {
+                // If an earlier span failed and caller asked to continue, an older extension
+                // may have aborted the batch early: resume remaining steps in the outer loop.
+                if (hadBatchErr && p.continue) {
+                  nextI = span.stepIdx - 1;
+                  break;
+                }
+                const errMsg = "batch returned no result for this step";
+                lines.push(`${span.stepIdx + 1}. ${span.isFillForm ? `fillForm (${span.count} fields)` : span.labels[0]} — ${errMsg} (${ms} ms)`);
+                if (!p.continue) {
+                  stoppedAt = span.stepIdx + 1;
+                  lines.push(`   ↳ stopped here; full reply:\n     ${errMsg}`);
+                  break;
+                }
+                hadBatchErr = true;
+                continue;
+              }
               const errRes = subRes.find((x) => !x?.ok);
               if (span.isFillForm) {
                 const okSummaries = subRes.filter((x) => x?.ok).map((x) => x.summary ?? x.op);
-                if (errRes) {
-                  const errMsg = String(errRes.error ?? "batch step failed");
+                if (errRes || subRes.length < span.count) {
+                  const errMsg = String(errRes?.error ?? `batch returned ${subRes.length} of ${span.count} field results`);
                   lines.push(`${span.stepIdx + 1}. fillForm (${span.count} fields) — ${errMsg} (${ms} ms)`);
                   if (!p.continue) {
                     stoppedAt = span.stepIdx + 1;
                     lines.push(`   ↳ stopped here; full reply:\n     ${errMsg}`);
-                  } else {
-                    nextI = span.stepIdx;
+                    break;
                   }
-                  break;
+                  hadBatchErr = true;
+                  continue;
                 }
                 lines.push(`${span.stepIdx + 1}. fillForm (${span.count} fields) — ${okSummaries.join(", ")} (${ms} ms)`);
               } else {
@@ -1273,10 +1527,10 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
                   if (!p.continue) {
                     stoppedAt = span.stepIdx + 1;
                     lines.push(`   ↳ stopped here; full reply:\n     ${errMsg}`);
-                  } else {
-                    nextI = span.stepIdx;
+                    break;
                   }
-                  break;
+                  hadBatchErr = true;
+                  continue;
                 }
                 const detail = x.op === "read" ? JSON.stringify(x.value ?? "") : (x.summary ?? "ok");
                 lines.push(`${span.stepIdx + 1}. ${span.labels[0]} — ${detail} (${ms} ms)`);
@@ -1288,6 +1542,7 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
             continue;
           }
         }
+        const effectiveSettle = st.settle ?? (isWaitOrNavStep(nextSt) ? 0 : undefined);
         let op: string, params: any, label: string;
         if (typeof st?.find === "string") {
           op = "find"; label = `find ${JSON.stringify(st.find)}`;
@@ -1301,13 +1556,13 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
           op = "select"; params = { ref: st.ref, value: st.select };
           label = `select [${st.ref}] ← ${JSON.stringify(st.select)}`;
         } else if (typeof st?.click === "number") {
-          op = "click"; params = { ref: st.click, confirm: st.confirm, settle: st.settle };
+          op = "click"; params = { ref: st.click, confirm: st.confirm, settle: effectiveSettle };
           label = `click [${st.click}]`;
         } else if (st?.click && typeof st.click === "object" && typeof st.click.x === "number" && typeof st.click.y === "number") {
-          op = "click"; params = { x: st.click.x, y: st.click.y, confirm: st.confirm, settle: st.settle };
+          op = "click"; params = { x: st.click.x, y: st.click.y, confirm: st.confirm, settle: effectiveSettle };
           label = `click (${st.click.x}, ${st.click.y})`;
         } else if (typeof st?.press === "string") {
-          op = "press"; params = { key: st.press, ref: st.ref, confirm: st.confirm };
+          op = "press"; params = { key: st.press, ref: st.ref, confirm: st.confirm, ...(effectiveSettle !== undefined ? { settle: effectiveSettle } : {}) };
           label = `press ${st.press}${typeof st.ref === "number" ? ` [${st.ref}]` : ""}`;
         } else if (typeof st?.read === "number") {
           op = "read"; params = { ref: st.read };
@@ -1339,10 +1594,14 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
         const ts = performance.now();
         const r = await execRouted(ctl, op, params, ctx?.isCancelled ? { isCancelled: ctx.isCancelled } : undefined);
         const ms = Math.round(performance.now() - ts);
-        const first = r.text.split("\n").find((l) => /^(Clicked|Filled|Typed|Selected|Uploaded|Matched|Fields:|Goal reached|Stuck|Stopped|Refusing|Not acting|Nothing|Navigated|Pressed|Looping|Step limit)/.test(l)) ?? r.text.split("\n")[0];
+        const first = op === "read"
+          ? r.text.split("\n")[0]
+          : (r.text.split("\n").find((l) => /^(Clicked|Filled|Typed|Selected|Uploaded|Matched|Fields:|Goal reached|Stuck|Stopped|Refusing|Not acting|Nothing|Navigated|Pressed|Looping|Step limit)/.test(l)) ?? r.text.split("\n")[0]);
         const urlLine = r.text.match(/^URL: (\S+)/m)?.[1]; if (urlLine) lastUrl = urlLine;
         else if (ctl.lastUrl) lastUrl = ctl.lastUrl;
-        const bad = r.isError || /^(Refusing|Not acting|Nothing|Stuck|Stopped|Looping|Step limit)/.test(first);
+        const bad = op === "read"
+          ? Boolean(r.isError)
+          : Boolean(r.isError || /^(Refusing|Not acting|Nothing|Stuck|Stopped|Looping|Step limit)/.test(first));
         lines.push(`${i + 1}. ${label} — ${first} (${ms} ms)`);
         if (bad && !p.continue) { stoppedAt = i + 1; lines.push(`   ↳ stopped here; full reply:\n${r.text.split("\n").map((l) => "     " + l).join("\n")}`); break; }
       }
@@ -1531,6 +1790,7 @@ if (process.argv.includes("--stop")) {
         return new Response("browsteer hub", { status: 200 });
       },
       websocket: {
+        maxPayloadLength: 64 * 1024 * 1024,
         message(ws, raw) {
           let msg: any; try { msg = JSON.parse(String(raw)); } catch { return; }
           if (msg.type === "ping") return; // extension keep-alive (holds Chrome's service worker open)
@@ -1623,31 +1883,53 @@ if (process.argv.includes("--stop")) {
           // YOLO mode switched in the extension's Settings: only the browser itself can say so.
           if (msg.type === "yolo" && ws.data.role === "extension") { ws.data.yolo = msg.on === true; if (!ws.data.yolo && ws.data.key) dropAutoPaired(ws.data.key); console.error(`[hub] YOLO mode ${ws.data.yolo ? "ON" : "off"} for a browser`); return; }
           if (msg.type === "unlock" && ws.data.role === "extension") { for (const c of controllers) if (c.paired.has(ws.data.key!)) c.site = null; return; }
-          if (ws.data.role === "extension") { const pr = pending.get(msg.id); if (!pr || pr.sock !== ws) return; clearTimeout(pr.timer); pending.delete(msg.id); if (msg.ok) { if (Array.isArray(msg.result?._dialogs)) dialogNotes.push(...msg.result._dialogs); pr.resolve(msg.result); } else pr.reject(new Error(msg.error ?? "unknown extension error")); return; }
+          if (ws.data.role === "extension") {
+            const pr = pending.get(msg.id);
+            if (!pr || pr.sock !== ws) return;
+            clearTimeout(pr.timer);
+            pending.delete(msg.id);
+            if (msg.ok) pr.resolve(msg.result);
+            else pr.reject(new Error(msg.error ?? "unknown extension error"));
+            return;
+          }
           if (ws.data.role === "control" && msg.type === "cancel" && typeof msg.id === "string") {
-            if (activeControlIds.has(msg.id)) cancelledIds.add(msg.id);
+            const ctl = ws.data.ctl!;
+            if (ctl.activeIds.has(msg.id)) ctl.cancelledIds.add(msg.id);
             return;
           }
           if (ws.data.role === "control" && typeof msg.op === "string") {
+            const ctl = ws.data.ctl!;
             const opId = typeof msg.id === "string" ? msg.id : String(msg.id ?? "");
-            if (opId) activeControlIds.add(opId);
+            if (opId) ctl.activeIds.add(opId);
             const ctx: OpContext = {
               progress: (done, total, message) => {
                 try { ws.send(JSON.stringify({ type: "progress", id: msg.id, progress: done, total, message })); } catch {}
               },
-              isCancelled: () => (opId ? cancelledIds.has(opId) : false),
+              isCancelled: () => (opId ? ctl.cancelledIds.has(opId) : false),
             };
-            execOp(ws.data.ctl!, msg.op, msg.params ?? {}, ctx).then((r) => {
-              const text = dialogNotes.length ? `${r.text}\n⚠ Page dialog${dialogNotes.length > 1 ? "s" : ""}: ${dialogNotes.splice(0).join(" · ")}` : r.text;
+            execOp(ctl, msg.op, msg.params ?? {}, ctx).then((r) => {
+              const text = ctl.dialogNotes.length
+                ? `${r.text}\n⚠ Page dialog${ctl.dialogNotes.length > 1 ? "s" : ""}: ${ctl.dialogNotes.splice(0).join(" · ")}`
+                : r.text;
               try { ws.send(JSON.stringify({ id: msg.id, ok: !r.isError, text })); } catch {}
             }).finally(() => {
-              if (opId) { activeControlIds.delete(opId); cancelledIds.delete(opId); }
+              if (opId) { ctl.activeIds.delete(opId); ctl.cancelledIds.delete(opId); }
             });
             return;
           }
         },
         close(ws) {
-          if (ws.data.ctl) controllers.delete(ws.data.ctl);
+          for (const [id, pr] of pending) {
+            if (pr.sock === ws) {
+              clearTimeout(pr.timer);
+              pending.delete(id);
+              pr.reject(new Error("Browser disconnected while request was in flight."));
+            }
+          }
+          if (ws.data.ctl) {
+            for (const id of ws.data.ctl.activeIds) ws.data.ctl.cancelledIds.add(id);
+            controllers.delete(ws.data.ctl);
+          }
           if (ws.data.role === "extension" && ws.data.key && browsers.get(ws.data.key) === ws) { browsers.delete(ws.data.key); dropAutoPaired(ws.data.key); console.error("[hub] browser disconnected"); }
         },
       },

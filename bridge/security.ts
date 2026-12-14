@@ -1,10 +1,10 @@
 // Hub security: who may connect, and what a connected session may reach.
 // Pure helpers plus the small amount of state kept under ~/.browsteer. hub.ts
 // decides when to call them; nothing here talks to the browser.
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { homedir } from "node:os";
-import { basename, extname, join, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 
 export const DATA_DIR = process.env.BROWSTEER_DB_DIR || join(homedir(), ".browsteer");
 
@@ -135,13 +135,38 @@ export function extensionAllowed(origin: string, allowed: string[], store: reado
 export { siteOf, sameSite } from "../extension/src/site";
 
 // ── Downloads ────────────────────────────────────────────────────────────────
+/** Resolve symlinks on the deepest existing ancestor, refusing dangling symlinks. */
+function resolveRealPath(p: string): string | null {
+  const tail: string[] = [];
+  let cur = resolve(p);
+  while (true) {
+    try {
+      const real = realpathSync(cur);
+      return tail.length ? join(real, ...tail.reverse()) : real;
+    } catch {
+      try { if (lstatSync(cur).isSymbolicLink()) return null; } catch {}
+      const parent = dirname(cur);
+      if (parent === cur) return resolve(p);
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 /** Resolve a saveTo path; it must land inside the download folder. Bare names are placed there. */
 export function resolveSavePath(saveTo: string, downloadDir: string): { path: string } | { error: string } {
   const dir = resolve(downloadDir);
+  const error = `saveTo must be inside ${dir} (give a file name, or a path under that folder). Change "downloadDir" in ~/.browsteer/config.json to use another folder.`;
   const wanted = expandHome(saveTo);
-  const path = resolve(dir, wanted);
-  if (path !== dir && path.startsWith(dir + sep)) return { path };
-  return { error: `saveTo must be inside ${dir} (give a file name, or a path under that folder). Change "downloadDir" in ~/.browsteer/config.json to use another folder.` };
+  const out = resolve(dir, wanted);
+  if (out === dir || !out.startsWith(dir + sep)) return { error };
+  const realBase = resolveRealPath(dir);
+  const realParent = resolveRealPath(dirname(out));
+  if (!realBase || !realParent || (realParent !== realBase && !realParent.startsWith(realBase + sep))) return { error };
+  try {
+    if (lstatSync(out).isSymbolicLink()) return { error };
+  } catch {}
+  return { path: out };
 }
 
 // ── Uploads ──────────────────────────────────────────────────────────────────

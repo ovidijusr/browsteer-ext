@@ -47,13 +47,27 @@ function openControl(): Promise<string | null> {
   return new Promise((resolve, reject) => {
     const sock = new WebSocket(HUB_URL);
     let settled = false;
-    const done = (v: string | null) => { if (settled) return; settled = true; clearTimeout(to); ws = sock; resolve(v); };
-    const to = setTimeout(() => { try { sock.close(); } catch {} reject(new Error("connect timeout")); }, 2000);
+    let legacyTo: ReturnType<typeof setTimeout> | undefined;
+    const done = (v: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(to);
+      if (legacyTo) clearTimeout(legacyTo);
+      ws = sock;
+      resolve(v);
+    };
+    const to = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (legacyTo) clearTimeout(legacyTo);
+      try { sock.close(); } catch {}
+      reject(new Error("connect timeout"));
+    }, 2000);
     sock.onopen = () => {
       sock.send(JSON.stringify({ type: "hello", role: "control", token: readToken(), version: VERSION }));
       clearTimeout(to);
       // Hubs from before 2.0.0 never answer the hello; give a current one a moment to.
-      setTimeout(() => done(null), 1500);
+      legacyTo = setTimeout(() => done(null), 1500);
     };
     sock.onmessage = (ev) => {
       let m: any; try { m = JSON.parse(String(ev.data)); } catch { return; }
@@ -61,7 +75,12 @@ function openControl(): Promise<string | null> {
       if (m.type === "denied") {
         const text = `The Browsteer hub refused this session: ${m.reason} Restart the hub (bun run hub:stop) and try again.`;
         console.error(`[browsteer] ${text}`);
-        if (!settled) { settled = true; clearTimeout(to); reject(new Denied(text)); } else failAll(text);
+        if (!settled) {
+          settled = true;
+          clearTimeout(to);
+          if (legacyTo) clearTimeout(legacyTo);
+          reject(new Denied(text));
+        } else failAll(text);
         return;
       }
       if (m.type === "progress") {
@@ -76,12 +95,26 @@ function openControl(): Promise<string | null> {
       p.resolve(m);
     };
     sock.onclose = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(to);
+        if (legacyTo) clearTimeout(legacyTo);
+        reject(new Error("hub closed before welcome"));
+        return;
+      }
       if (ws !== sock) return;
       ws = null;
       // A hub restart (e.g. after an update) must not leave calls waiting for the 130 s timeout.
       failAll("The Browsteer hub restarted while this call was running. Run it again.");
     };
-    sock.onerror = () => { clearTimeout(to); reject(new Error("connect error")); };
+    sock.onerror = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(to);
+        if (legacyTo) clearTimeout(legacyTo);
+        reject(new Error("connect error"));
+      }
+    };
   });
 }
 
@@ -146,7 +179,12 @@ async function forward(op: string, args: Record<string, unknown>, extra?: any): 
     const signal: AbortSignal | undefined = extra?.signal;
     let onAbort: (() => void) | undefined;
     const cleanup = () => { if (signal && onAbort) signal.removeEventListener("abort", onAbort); };
-    const timer = setTimeout(() => { cleanup(); pending.delete(id); resolve({ ok: false, text: `hub timeout on '${op}'` }); }, 130_000);
+    const timer = setTimeout(() => {
+      cleanup();
+      pending.delete(id);
+      try { ws?.send(JSON.stringify({ type: "cancel", id })); } catch {}
+      resolve({ ok: false, text: `hub timeout on '${op}'` });
+    }, 130_000);
     if (signal) {
       onAbort = () => {
         if (!pending.has(id)) return;
@@ -159,7 +197,14 @@ async function forward(op: string, args: Record<string, unknown>, extra?: any): 
       signal.addEventListener("abort", onAbort, { once: true });
     }
     pending.set(id, { resolve: (m: any) => resolve({ ok: m.ok, text: m.text }), timer, onProgress, cleanup });
-    ws!.send(JSON.stringify({ id, op, params: args }));
+    try {
+      ws!.send(JSON.stringify({ id, op, params: args }));
+    } catch (e: any) {
+      clearTimeout(timer);
+      cleanup();
+      pending.delete(id);
+      resolve({ ok: false, text: `failed to send '${op}' to hub: ${e?.message ?? e}` });
+    }
   });
   return staleNote ? { ok: r.ok, text: r.text + staleNote } : r;
 }
@@ -175,7 +220,8 @@ const mcp = new McpServer(
   },
 );
 
-const BROWSER_ARG = z.string().optional().describe("Target browser name or key");
+const BROWSER_ARG = z.string().optional().describe("Browser name or key");
+const ACTION_SNAPSHOT = z.enum(["none", "diff", "interactive", "full"]).optional().describe("Post-action diff/snapshot");
 
 function tool(name: string, config: any) {
   const op = name.replace(/^browser_/, "");
@@ -192,82 +238,78 @@ function tool(name: string, config: any) {
 tool("browser_pair", {
   title: "Pair with a browser",
   description:
-    "Select a connected browser by pairing key (from the popup, e.g. 'bst-ab12-cd34-ef56') or, in YOLO mode, omit key (or pass browser name). " +
-    "Call once per browser to drive several in one session; the last paired is default.",
+    "Select a browser by pairing key (e.g. 'bst-ab12-cd34-ef56') or omit key in YOLO mode (or pass browser name). Call once per browser; last paired is default.",
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   inputSchema: {
-    key: z.string().optional().describe("Pairing key from extension popup"),
-    browser: z.string().optional().describe("YOLO browser name ('firefox', 'chrome', 'edge', 'brave')"),
+    key: z.string().optional().describe("Pairing key from popup"),
+    browser: z.string().optional().describe("YOLO browser name"),
   },
 });
 
 tool("browser_snapshot", {
   title: "Snapshot page",
   description:
-    "Token-efficient accessibility tree of the active tab. Lines `[N] role \"name\"` are actionable refs (valid until next DOM change/navigation); bare quoted lines are text. " +
-    "Auto-applies saved filters and collapses repeated runs/chrome (pass raw:true if something is missing).",
+    "Compact accessibility tree of the active tab (`[N] role \"name\"` refs valid until next DOM change). Auto-applies saved filters and reductions (raw:true bypasses).",
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   inputSchema: {
-    interactiveOnly: z.boolean().optional().describe("Actionable refs only, no page text (cheapest)"),
-    raw: z.boolean().optional().describe("Bypass saved filters and all reductions"),
+    interactiveOnly: z.boolean().optional().describe("Actionable refs only (cheapest)"),
+    raw: z.boolean().optional().describe("Bypass filters and reductions"),
+    maxChars: z.number().int().min(500).max(200_000).optional().describe("Cap tree length in chars"),
+    viewportOnly: z.boolean().optional().describe("Only in-viewport elements"),
   },
 });
 
 tool("browser_links", {
   title: "List links",
-  description:
-    "Return links on the page (or under [ref]) as `label ⇢ url`, with shared URL prefix/suffix hoisted to the header. Cheaper than snapshot/html when navigating a list.",
+  description: "List page (or [ref] subtree) links as `label ⇢ url` with shared prefix/suffix hoisted.",
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   inputSchema: {
-    ref: z.number().int().optional().describe("Scope to this element's subtree"),
+    ref: z.number().int().optional().describe("Scope to element subtree"),
     limit: z.number().int().optional().describe("Max links (default 200)"),
   },
 });
 
 tool("browser_form", {
   title: "Inspect form state",
-  description:
-    "List form controls with live values, *checked, chosen <select> option, *required, *disabled, and inline errors (passwords masked). Reassigns refs so you can fill/select directly.",
+  description: "List form controls with live values, *checked, selected option, *required, *disabled, and errors (passwords masked). Reassigns refs.",
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   inputSchema: {
-    ref: z.number().int().optional().describe("Scope to this form/container ref"),
+    ref: z.number().int().optional().describe("Scope to form/container ref"),
   },
 });
 
 tool("browser_click", {
   title: "Click element",
-  description:
-    "Click [ref] from the latest snapshot/scan, or viewport coordinates (x, y) from browser_scan. Waits briefly for the page to settle; if nothing changed, escalate to browser_scan.",
+  description: "Click [ref] or viewport (x, y) from browser_scan. Waits briefly to settle; if nothing changed, escalate to browser_scan.",
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   inputSchema: {
-    ref: z.number().int().optional().describe("Element ref from snapshot/scan"),
-    confirm: z.boolean().optional().describe("Required for irreversible-sounding controls after user approval"),
-    x: z.number().optional().describe("Viewport x in CSS px (with y, instead of ref)"),
-    y: z.number().optional().describe("Viewport y in CSS px"),
-    settle: z.number().int().min(0).max(5000).optional().describe("Max settle wait ms (default 800, 0 = immediate)"),
+    ref: z.number().int().optional().describe("Element ref"),
+    confirm: z.boolean().optional().describe("Confirm irreversible control"),
+    x: z.number().optional().describe("Viewport x px"),
+    y: z.number().optional().describe("Viewport y px"),
+    settle: z.number().int().min(0).max(5000).optional().describe("Settle cap ms (default 800, 0 = none)"),
+    snapshot: ACTION_SNAPSHOT,
   },
 });
 
 tool("browser_fill", {
   title: "Fill input",
-  description:
-    "Enter text into textbox/textarea/select [ref]. Set type:true when a framework ignores value-set (uses keyboard-style input and verifies the value stuck).",
+  description: "Enter text into [ref]. Set type:true for keyboard-style typing fallback when frameworks ignore value-set.",
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   inputSchema: {
     ref: z.number().int().describe("Element ref"),
     value: z.string().describe("Text to enter"),
-    type: z.boolean().optional().describe("Keyboard-style typing fallback"),
-    commit: z.boolean().optional().describe("With type:true, blur after typing"),
+    type: z.boolean().optional().describe("Keyboard typing fallback"),
+    commit: z.boolean().optional().describe("Blur after typing"),
   },
 });
 
 tool("browser_scan", {
   title: "Visual scan (fallback)",
-  description:
-    "Fallback when snapshot misses a widget: hit-tests a viewport (or [ref]) grid and lists visible targets with refs and @x,y coordinates for browser_click.",
+  description: "Hit-test viewport (or [ref]) grid to list visible targets with refs and @x,y coordinates when snapshot misses a widget.",
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   inputSchema: {
-    ref: z.number().int().optional().describe("Scope to this element's box"),
+    ref: z.number().int().optional().describe("Scope to element box"),
     step: z.number().int().min(6).max(80).optional().describe("Grid spacing px (default 16)"),
     limit: z.number().int().min(10).max(400).optional().describe("Max targets (default 120)"),
   },
@@ -275,8 +317,7 @@ tool("browser_scan", {
 
 tool("browser_dialogs", {
   title: "Answer page dialogs",
-  description:
-    "Set a one-shot answer for the next confirm() or prompt() (alert() is auto-answered) and return dialog text seen since the last call.",
+  description: "Set one-shot policy for next confirm()/prompt() (alert auto-answered) and return seen dialog text.",
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   inputSchema: {
     confirm: z.enum(["native", "accept", "dismiss"]).optional().describe("Next confirm() policy"),
@@ -286,24 +327,24 @@ tool("browser_dialogs", {
 
 tool("browser_select", {
   title: "Select dropdown option",
-  description:
-    "Select an option in a native <select> [ref] by label or value (case-insensitive). For custom dropdowns, use browser_click.",
+  description: "Select a native <select> [ref] option by label or value. Use browser_click for custom dropdowns.",
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   inputSchema: {
     ref: z.number().int().describe("Combobox ref"),
     value: z.string().describe("Option label or value"),
+    snapshot: ACTION_SNAPSHOT,
   },
 });
 
 tool("browser_upload", {
   title: "Upload file",
-  description:
-    "Attach file(s) from the configured upload folder (default ~/Downloads/browsteer-upload, max 10 MB) to file input/button/drop-zone [ref]. Only upload when the user asked.",
+  description: "Attach file(s) from uploadDir (default ~/Downloads/browsteer-upload, max 10 MB) to [ref]. Only upload when asked.",
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   inputSchema: {
-    ref: z.number().int().describe("File input, button, or drop-zone ref"),
-    file: z.string().optional().describe("File name inside uploadDir"),
-    files: z.array(z.string()).optional().describe("Multiple file names inside uploadDir"),
+    ref: z.number().int().describe("File input/button/drop-zone ref"),
+    file: z.string().optional().describe("File name in uploadDir"),
+    files: z.array(z.string()).optional().describe("Multiple file names in uploadDir"),
+    snapshot: ACTION_SNAPSHOT,
   },
 });
 
@@ -451,6 +492,7 @@ tool("browser_press", {
     key: z.string().describe("Key name or single character"),
     ref: z.number().int().optional().describe("Target ref (omit for focused element)"),
     confirm: z.boolean().optional().describe("Required for irreversible submits after user approval"),
+    snapshot: ACTION_SNAPSHOT,
   },
 });
 

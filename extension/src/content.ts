@@ -20,30 +20,35 @@ installDialogHooks(window);
 
 // ── "Claude is working here" ─────────────────────────────────────────────────
 // A bar across the top of the tab while requests are arriving, so it is never a
-// surprise that the page is being read or operated. It lives in a closed shadow
-// root on <html>: page styles cannot hide it, page scripts cannot read inside it,
-// and showing or hiding it does not count as a change to the page.
+// surprise that the page is being read or operated. Mounted lazily on the first
+// working() call inside a closed shadow root on <html>: zero DOM footprint on
+// idle/blocked pages, page styles cannot hide it, page scripts cannot read inside it.
 const working = (() => {
+  let host: HTMLElement | null = null;
   let bar: HTMLElement | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    const host = document.createElement("browsteer-working");
-    host.setAttribute("aria-hidden", "true");
-    // Inline and !important: a page stylesheet cannot restyle or hide it. (A page
-    // script can still remove the element; the toolbar badge does not depend on it.)
-    for (const [k, v] of Object.entries({ all: "initial", display: "block", visibility: "visible", opacity: "1", position: "fixed", top: "0", left: "0", right: "0", height: "0", "z-index": "2147483647", "pointer-events": "none" }))
-      host.style.setProperty(k, v, "important");
-    const root = host.attachShadow({ mode: "closed" });
-    bar = document.createElement("div");
-    bar.style.cssText = "display:none;height:3px;background:#2447e0;box-shadow:0 0 0 1px rgba(255,255,255,.7)";
-    const tag = document.createElement("div");
-    tag.textContent = "Claude is working";
-    tag.style.cssText = "position:absolute;top:3px;right:12px;padding:3px 9px 4px;border-radius:0 0 7px 7px;background:#2447e0;color:#fff;font:600 11px/1.3 system-ui,sans-serif";
-    bar.append(tag);
-    root.append(bar);
-    document.documentElement.append(host);
-  } catch {}
+  const ensureMounted = () => {
+    if (host && host.isConnected && bar) return;
+    try {
+      host = document.createElement("browsteer-working");
+      host.setAttribute("aria-hidden", "true");
+      // Inline and !important: a page stylesheet cannot restyle or hide it. (A page
+      // script can still remove the element; the toolbar badge does not depend on it.)
+      for (const [k, v] of Object.entries({ all: "initial", display: "block", visibility: "visible", opacity: "1", position: "fixed", top: "0", left: "0", right: "0", height: "0", "z-index": "2147483647", "pointer-events": "none" }))
+        host.style.setProperty(k, v, "important");
+      const root = host.attachShadow({ mode: "closed" });
+      bar = document.createElement("div");
+      bar.style.cssText = "display:none;height:3px;background:#2447e0;box-shadow:0 0 0 1px rgba(255,255,255,.7)";
+      const tag = document.createElement("div");
+      tag.textContent = "Claude is working";
+      tag.style.cssText = "position:absolute;top:3px;right:12px;padding:3px 9px 4px;border-radius:0 0 7px 7px;background:#2447e0;color:#fff;font:600 11px/1.3 system-ui,sans-serif";
+      bar.append(tag);
+      root.append(bar);
+      document.documentElement.append(host);
+    } catch {}
+  };
   return () => {
+    ensureMounted();
     if (!bar) return;
     if (bar.style.display !== "block") bar.style.display = "block";
     if (timer) clearTimeout(timer);
@@ -60,15 +65,56 @@ function resolve(ref: number): Element {
   return el;
 }
 
-// Settle detection lives in the HUB, not here: page timers (setTimeout /
-// setInterval / rAF) are throttled to seconds in background tabs, so an
-// in-page wait blew past its own cap. The page only keeps a mutation counter;
-// the hub polls `pulse` over messaging (which is not throttled) and decides.
+// Settle detection lives in background.ts (unthrottled) and is driven lazily:
+// no 24/7 document-wide MutationObserver runs on idle pages. armSettleObserver
+// attaches only during click/pulse windows, emits throttled (30ms) tabMutated
+// pings to background.ts, and disconnects automatically (max 3s).
 let mutations = 0;
-try {
-  new MutationObserver(() => { mutations++; }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
-} catch {}
+let settleObserver: MutationObserver | null = null;
+let settleDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let settleEmitPing = false;
+let lastMutPing = 0;
+let pendingMutPing: ReturnType<typeof setTimeout> | null = null;
+
+function sendMutatedPing() {
+  lastMutPing = Date.now();
+  try { Promise.resolve(ext.runtime.sendMessage({ type: "tabMutated" })).catch(() => {}); } catch {}
+}
+
+function armSettleObserver(durationMs = 2000, emitPing = true) {
+  const capped = Math.min(Math.max(200, Number(durationMs) || 2000), 3000);
+  if (emitPing) settleEmitPing = true;
+  if (!settleObserver) {
+    try {
+      settleObserver = new MutationObserver(() => {
+        mutations++;
+        if (!settleEmitPing) return;
+        const now = Date.now();
+        const elapsed = now - lastMutPing;
+        if (elapsed >= 30) {
+          if (pendingMutPing) { clearTimeout(pendingMutPing); pendingMutPing = null; }
+          sendMutatedPing();
+        } else if (!pendingMutPing) {
+          pendingMutPing = setTimeout(() => {
+            pendingMutPing = null;
+            sendMutatedPing();
+          }, 30 - elapsed);
+        }
+      });
+      settleObserver.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    } catch {}
+  }
+  if (settleDisconnectTimer) clearTimeout(settleDisconnectTimer);
+  settleDisconnectTimer = setTimeout(() => {
+    settleDisconnectTimer = null;
+    settleEmitPing = false;
+    if (pendingMutPing) { clearTimeout(pendingMutPing); pendingMutPing = null; }
+    if (settleObserver) { settleObserver.disconnect(); settleObserver = null; }
+  }, capped);
+}
+
 function pulse() {
+  if (!settleObserver) armSettleObserver(1000, false);
   return { url: location.href, mutations, ready: document.readyState };
 }
 
@@ -77,10 +123,11 @@ function about(el: Element): { role: string; name: string } {
   return { role: roleOf(el), name: accessibleName(el).slice(0, 80) };
 }
 
-function doClick(ref: number, confirm = false) {
+function doClick(ref: number, confirm = false, watchSettle = false, settleMs?: number) {
   const el = resolve(ref) as HTMLElement;
   guardClick(el, confirm);
   el.scrollIntoView({ block: "center" });
+  armSettleObserver(settleMs ?? 2000, watchSettle);
   const before = mutations;
   const r = el.getBoundingClientRect();
   const x = r.left + r.width / 2, y = r.top + r.height / 2;
@@ -99,8 +146,9 @@ function hitTarget(el: HTMLElement, x: number, y: number): HTMLElement {
   return hit instanceof HTMLElement && el.contains(hit) ? hit : el;
 }
 
-function doClickAt(x: number, y: number, confirm = false) {
+function doClickAt(x: number, y: number, confirm = false, watchSettle = false, settleMs?: number) {
   guardClick(deepElementAt(document, x, y), confirm, "browser_click({ x, y, confirm: true })");
+  armSettleObserver(settleMs ?? 2000, watchSettle);
   const before = mutations;
   const r = clickAt(document, x, y);
   return { url: location.href, mutations: before, pulse: true, hit: r.hit };
@@ -108,13 +156,40 @@ function doClickAt(x: number, y: number, confirm = false) {
 
 function doFill(ref: number, value: string) {
   const ref0 = resolve(ref);
+  if (ref0 instanceof HTMLSelectElement) {
+    doSelect(ref, value);
+    return { url: location.href, el: about(ref0) };
+  }
   // A custom-element host (<gds-input>, <my-field>) is not the field; the input inside it is.
-  const el = (ref0 instanceof HTMLSelectElement ? ref0 : editableIn(ref0)) as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+  const el = editableIn(ref0) as HTMLElement;
+  if (el instanceof HTMLSelectElement) {
+    const want = value.trim().toLowerCase();
+    const opts = Array.from(el.options);
+    const match =
+      opts.find((o) => o.text.trim().toLowerCase() === want || o.value.toLowerCase() === want) ??
+      opts.find((o) => o.text.trim().toLowerCase().includes(want) || o.value.toLowerCase().includes(want));
+    if (!match) {
+      const list = opts.map((o) => o.text.trim()).filter(Boolean).slice(0, 40).join(", ");
+      throw new Error(`No option matching "${value}" in select [${ref}]. Options: ${list}`);
+    }
+    el.focus();
+    el.value = match.value;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return { url: location.href, el: about(ref0) };
+  }
+  if (el.isContentEditable) {
+    el.focus();
+    el.textContent = value;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return { url: location.href, el: about(ref0) };
+  }
   el.focus();
   // Use the native value setter so React/Vue/etc. detect the change.
   const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-  if (setter) setter.call(el, value);
+  if (setter && (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) setter.call(el, value);
   else (el as HTMLInputElement).value = value;
   el.dispatchEvent(new Event("input", { bubbles: true }));
   el.dispatchEvent(new Event("change", { bubbles: true }));
@@ -224,14 +299,18 @@ function doRead(ref: number) {
 async function pageFetch(p: any) {
   const w: any = globalThis as any;
   const method = String(p.method ?? "GET").toUpperCase();
-  // No redirects, for the same reason as the background fetch: the first hop is the only one that was checked.
-  const init = { method, credentials: "include", headers: p.headers ?? {}, body: method === "GET" || method === "HEAD" ? undefined : p.body, redirect: p.followRedirects === true ? "follow" : "error" };
+  // Never follow redirects natively: background.ts validates every hop with followSafely.
+  const init = { method, credentials: "include", headers: p.headers ?? {}, body: method === "GET" || method === "HEAD" ? undefined : p.body, redirect: "error" };
   // Objects handed to the page's fetch must live in the page compartment (cloneInto), else
   // "Permission denied to access property 'constructor'". Read the body as text — a page-side
   // ArrayBuffer is just as unreachable. (Text-only is fine: this op exists for page APIs.)
   const res = w.content?.fetch && w.cloneInto ? await w.content.fetch(String(p.url), w.cloneInto(init, window)) : await fetch(String(p.url), init as RequestInit);
   const txt: string = await res.text();
   const bytes = new TextEncoder().encode(txt);
+  const MAX_FETCH_BYTES = 10 * 1024 * 1024;
+  if (bytes.length > MAX_FETCH_BYTES) {
+    throw new Error(`Response body is ${(bytes.length / (1024 * 1024)).toFixed(1)} MB (limit 10 MB)`);
+  }
   let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000) as unknown as number[]);
   return { status: res.status, contentType: String(res.headers.get("content-type") ?? ""), finalUrl: String(res.url), size: bytes.length, bodyBase64: btoa(bin) };
@@ -266,19 +345,29 @@ const KEYS: Record<string, string> = {
   Enter: "Enter", Tab: "Tab", Escape: "Escape", Backspace: "Backspace",
   ArrowUp: "ArrowUp", ArrowDown: "ArrowDown", ArrowLeft: "ArrowLeft", ArrowRight: "ArrowRight",
 };
+function keyCodeFor(key: string): string {
+  if (key === " ") return "Space";
+  if (/^[0-9]$/.test(key)) return `Digit${key}`;
+  if (/^[a-zA-Z]$/.test(key)) return `Key${key.toUpperCase()}`;
+  return KEYS[key] ?? key;
+}
 function doPress(key: string, ref?: number, confirm = false) {
   const el = ((ref != null ? resolve(ref) : document.activeElement) as HTMLElement) ?? document.body;
   // Enter and Space activate things: the focused control, or the form the field is in.
   guardPress(el, key, confirm);
   el.focus?.();
-  const code = key.length === 1 ? `Key${key.toUpperCase()}` : (KEYS[key] ?? key);
+  const code = keyCodeFor(key);
   const keyCode =
     key === "Enter" ? 13 : key === "Tab" ? 9 : key === "Escape" ? 27 :
     key === "ArrowUp" ? 38 : key === "ArrowDown" ? 40 : key === "ArrowLeft" ? 37 : key === "ArrowRight" ? 39 :
-    key === "Backspace" ? 8 : key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0;
+    key === "Backspace" ? 8 : key === " " ? 32 : key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0;
   const init: KeyboardEventInit = { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true } as any;
-  el.dispatchEvent(new KeyboardEvent("keydown", init));
+  const downEv = new KeyboardEvent("keydown", init);
+  el.dispatchEvent(downEv);
   if (key.length === 1) el.dispatchEvent(new KeyboardEvent("keypress", init));
+  if (key === "Enter" && el instanceof HTMLInputElement && el.form && !downEv.defaultPrevented) {
+    (el.form as any).requestSubmit?.();
+  }
   el.dispatchEvent(new KeyboardEvent("keyup", init));
   return { url: location.href, pressed: key };
 }
@@ -411,9 +500,22 @@ function doWaitFor(params: WaitForParams = {}) {
 
   const unmet = (): string[] => {
     const pending: string[] = [];
-    const bodyText = hasText || hasTextGone ? (document.body?.innerText ?? "") : "";
-    if (hasText && !bodyText.includes(params.text!)) pending.push(`text "${params.text}"`);
-    if (hasTextGone && bodyText.includes(params.textGone!)) pending.push(`textGone "${params.textGone}"`);
+    // Pre-check zero-layout textContent before touching innerText so style/class
+    // mutations when the target text is absent never force layout reflow.
+    let rawText: string | null = null;
+    let innerText: string | null = null;
+    const getRaw = () => (rawText ??= document.body?.textContent ?? "");
+    const getInner = () => (innerText ??= document.body?.innerText ?? "");
+    if (hasText) {
+      if (!getRaw().includes(params.text!) || !getInner().includes(params.text!)) {
+        pending.push(`text "${params.text}"`);
+      }
+    }
+    if (hasTextGone) {
+      if (getRaw().includes(params.textGone!) && getInner().includes(params.textGone!)) {
+        pending.push(`textGone "${params.textGone}"`);
+      }
+    }
     if (hasSelector && !document.querySelector(params.selector!)) pending.push(`selector "${params.selector}"`);
     if (hasSelectorGone && document.querySelector(params.selectorGone!)) pending.push(`selectorGone "${params.selectorGone}"`);
     if (hasEnabled) {
@@ -437,16 +539,21 @@ function doWaitFor(params: WaitForParams = {}) {
     let done = false;
     let observer: MutationObserver | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastCheck = 0;
 
     const cleanup = () => {
       if (observer) { observer.disconnect(); observer = null; }
       window.removeEventListener("popstate", check);
       window.removeEventListener("hashchange", check);
+      if (debounceTimer != null) { clearTimeout(debounceTimer); debounceTimer = null; }
       if (timer != null) { clearTimeout(timer); timer = null; }
     };
 
     const check = () => {
       if (done) return;
+      lastCheck = Date.now();
+      if (debounceTimer != null) { clearTimeout(debounceTimer); debounceTimer = null; }
       try {
         if (unmet().length === 0) {
           done = true;
@@ -460,7 +567,17 @@ function doWaitFor(params: WaitForParams = {}) {
       }
     };
 
-    observer = new MutationObserver(check);
+    const scheduleCheck = () => {
+      if (done) return;
+      const elapsed = Date.now() - lastCheck;
+      if (elapsed >= 40) {
+        check();
+      } else if (debounceTimer == null) {
+        debounceTimer = setTimeout(check, 40 - elapsed);
+      }
+    };
+
+    observer = new MutationObserver(scheduleCheck);
     observer.observe(document.documentElement ?? document, {
       childList: true,
       subtree: true,
@@ -567,13 +684,16 @@ function runBatchStep(step: BatchStep, op: string): BatchStepResult {
   }
 }
 
-function doBatch(params: { steps?: BatchStep[] } = {}) {
+function doBatch(params: { steps?: BatchStep[]; continueOnError?: boolean } = {}) {
   const steps = params?.steps;
   if (!Array.isArray(steps)) throw new Error("batch requires a steps array.");
   if (steps.length > 50) throw new Error(`batch accepts at most 50 steps (got ${steps.length}).`);
+  const continueOnError = params?.continueOnError === true;
+  const startHref = location.href;
 
   const results: BatchStepResult[] = [];
   let stoppedAt: number | undefined;
+  let navigated = false;
 
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
@@ -582,7 +702,19 @@ function doBatch(params: { steps?: BatchStep[] } = {}) {
       results.push(runBatchStep(step, op));
     } catch (e: any) {
       results.push({ ok: false, op, error: String(e?.message ?? e) });
-      stoppedAt = i + 1;
+      if (!continueOnError) {
+        stoppedAt = i + 1;
+        break;
+      }
+    }
+    if (location.href !== startHref && i + 1 < steps.length) {
+      navigated = true;
+      stoppedAt = i + 2;
+      results.push({
+        ok: false,
+        op: String(steps[i + 1]?.op ?? ""),
+        error: `Page URL changed to ${location.href} after step ${i + 1}; stopped remaining ${steps.length - i - 1} step(s).`,
+      });
       break;
     }
   }
@@ -592,6 +724,7 @@ function doBatch(params: { steps?: BatchStep[] } = {}) {
     url: location.href,
     title: document.title,
     ...(stoppedAt != null ? { stoppedAt } : {}),
+    ...(navigated ? { navigated: true } : {}),
   };
 }
 
@@ -606,6 +739,8 @@ function handleOp(op: string, params: any): unknown {
         chrome: params?.chrome,
         collapse: params?.collapse,
         dedup: params?.dedup,
+        maxChars: params?.maxChars,
+        viewportOnly: params?.viewportOnly === true,
       });
     case "links": {
       const root = params?.ref != null ? (resolve(params.ref) as Element) : undefined;
@@ -619,7 +754,9 @@ function handleOp(op: string, params: any): unknown {
       return { ...formReport(document, { root }), title: document.title };
     }
     case "href": { const el = resolve(params.ref) as Element; return { url: location.href, href: absoluteHref(el, location.href) }; }
-    case "click": return params?.ref == null && params?.x != null ? doClickAt(params.x, params.y, params.confirm === true) : doClick(params.ref, params.confirm === true);
+    case "click": return params?.ref == null && params?.x != null
+      ? doClickAt(params.x, params.y, params.confirm === true, params?.watchSettle === true, params?.settleMs)
+      : doClick(params.ref, params.confirm === true, params?.watchSettle === true, params?.settleMs);
     case "scan": {
       const root = params?.ref != null ? (resolve(params.ref) as Element) : undefined;
       return scan(document, { root, step: params?.step, limit: params?.limit });

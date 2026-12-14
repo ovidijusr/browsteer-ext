@@ -1,6 +1,6 @@
 // The extension's access rules:  bun test test/policy.test.ts
 import { describe, expect, test } from "bun:test";
-import { ARM_MINUTES, DEFAULT_SETTINGS, FOREVER, KEY_RE, alwaysOnPatch, armUntil, covers, genKey, isArmed, isWrite, refusal, siteAllowed, type Settings } from "../extension/src/policy";
+import { ARM_MINUTES, DEFAULT_SETTINGS, FOREVER, KEY_RE, alwaysOnPatch, armUntil, covers, genKey, hostOf, isArmed, isWrite, refusal, siteAllowed, type Settings } from "../extension/src/policy";
 import { needsGuard } from "../extension/src/risk";
 
 const NOW = 1_800_000_000_000;
@@ -56,6 +56,15 @@ describe("sites", () => {
     expect(siteAllowed(armed({ siteMode: "block", block: ["bank.test"] }), "bank.test")).toBe(false);
     expect(siteAllowed(armed({ siteMode: "block", block: ["bank.test"] }), "wiki.test")).toBe(true);
   });
+  test("trailing-dot FQDNs cannot bypass block or allow rules", () => {
+    expect(hostOf("https://bank.example./")).toBe("bank.example");
+    expect(hostOf("https://www.bank.example.../login")).toBe("www.bank.example");
+    expect(hostOf("https://./")).toBe(null);
+    expect(covers("bank.example", "bank.example.")).toBe(true);
+    expect(covers("bank.example.", "www.bank.example.")).toBe(true);
+    expect(siteAllowed(armed({ siteMode: "block", block: ["bank.example"] }), "bank.example.")).toBe(false);
+    expect(siteAllowed(armed({ siteMode: "block", block: ["bank.example"] }), "www.bank.example.")).toBe(false);
+  });
 });
 
 describe("the gate", () => {
@@ -83,6 +92,9 @@ describe("the gate", () => {
     for (const method of ["POST", "PUT", "PATCH"]) {
       expect(refusal(ro, "fetchBatch", { items: [{ url: "https://example.com/a", method: "GET" }, { url: "https://example.com/b", method }] }, null, NOW)).toContain("read-only");
     }
+    expect(refusal(ro, "batch", { steps: [{ op: "read", selector: "h1" }, { op: "read", selector: "p" }] }, "example.com", NOW)).toBe(null);
+    expect(refusal(ro, "batch", { steps: [{ op: "read", selector: "h1" }, { op: "fill", ref: 1, value: "x" }] }, "example.com", NOW)).toContain("read-only");
+    expect(refusal(ro, "batch", { steps: [{ op: "click", ref: 1 }] }, "example.com", NOW)).toContain("read-only");
   });
   test("fetchBatch defers per-item host checks when host is null, but still gates lock and explicit hosts", () => {
     const items = [{ url: "https://example.com/a" }];
@@ -101,6 +113,10 @@ describe("commitment-sounding controls", () => {
   test("strong words are guarded on any control", () => {
     expect(needsGuard({ role: "button", name: "Delete account" })).toBe(true);
     expect(needsGuard({ role: "link", name: "Sign out" })).toBe(true);
+    for (const name of ["Authorize app", "Revoke token", "Deactivate account", "Terminate instance"]) {
+      expect(needsGuard({ role: "button", name })).toBe(true);
+      expect(needsGuard({ role: "link", name })).toBe(true);
+    }
   });
   test("weak words only on buttons; plain navigation is free", () => {
     expect(needsGuard({ role: "button", name: "Share" })).toBe(true);
@@ -128,5 +144,21 @@ describe("YOLO mode", () => {
     const s = { ...yolo, block: ["bank.example"] };
     expect(siteAllowed(s, "www.bank.example")).toBe(false);
     expect(refusal(s, "snapshot", {}, "www.bank.example")).toMatch(/blocked list/);
+    expect(refusal(s, "snapshot", {}, hostOf("https://bank.example./"))).toMatch(/blocked list/);
+    expect(refusal(s, "snapshot", {}, "bank.example.")).toMatch(/blocked list/);
+    expect(refusal(s, "openTab", { url: "https://bank.example./" }, null)).toMatch(/blocked list/);
+  });
+  test("non-http(s) URL schemes are refused even in YOLO mode", () => {
+    for (const url of ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,<h1>hi</h1>", "chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html"]) {
+      expect(refusal(yolo, "navigate", { url }, hostOf(url))).toMatch(/not a web page/i);
+      expect(refusal(yolo, "fetch", { url }, hostOf(url))).toMatch(/not a web page/i);
+      expect(refusal(yolo, "openTab", { url }, hostOf(url))).toMatch(/not a web page/i);
+      expect(refusal(yolo, "openTab", { url }, null)).toMatch(/not a web page/i);
+    }
+    expect(refusal(yolo, "tabs", {}, null)).toBeNull();
+    expect(refusal(yolo, "requests", {}, null)).toBeNull();
+    expect(refusal(yolo, "fetchBatch", { items: [] }, null)).toBeNull();
+    expect(refusal(yolo, "openTab", { url: "about:blank" }, null)).toBeNull();
+    expect(refusal(yolo, "openTab", {}, null)).toBeNull();
   });
 });

@@ -1462,3 +1462,148 @@ describe("Phase 1 fast verbs", () => {
     expect(mine.map((f) => f.progress)).toContain(4);
   });
 });
+
+describe("Round 2 hardening & Phase 2", () => {
+  const KEY_R2A = "bst-r201-aaaa-1111";
+  const KEY_R2B = "bst-r202-bbbb-2222";
+
+  async function openCtl() {
+    const c = new WebSocket(wsUrl());
+    const waits = new Map<string, (m: any) => void>();
+    let n = 0;
+    await waitOpen(c);
+    c.onmessage = (ev) => { const m = JSON.parse(String(ev.data)); if (m.id && m.type !== "progress") { waits.get(m.id)?.(m); waits.delete(m.id); } };
+    c.send(JSON.stringify({ type: "hello", role: "control", token: token() }));
+    await Bun.sleep(50);
+    const call = (op: string, params: Record<string, unknown> = {}) => new Promise<{ ok: boolean; text: string }>((res) => {
+      const id = `r2-${++n}`; waits.set(id, res); c.send(JSON.stringify({ id, op, params }));
+    });
+    return { c, call };
+  }
+
+  test("C2: browser disconnect immediately rejects in-flight pending ops", async () => {
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      // Intentionally never reply; close socket mid-request.
+      setTimeout(() => b.close(), 30);
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R2A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      expect((await call("pair", { key: KEY_R2A })).ok).toBe(true);
+      const t0 = performance.now();
+      const r = await call("snapshot", {});
+      const elapsed = performance.now() - t0;
+      expect(r.ok).toBe(false);
+      expect(r.text).toMatch(/disconnected/i);
+      expect(elapsed).toBeLessThan(1500);
+    } finally { c.close(); try { b.close(); } catch {} await Bun.sleep(40); }
+  });
+
+  test("H1: page dialog notes stay isolated per controller session", async () => {
+    const b1 = asExtension();
+    const b2 = asExtension();
+    await Promise.all([waitOpen(b1), waitOpen(b2)]);
+    b1.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      b1.send(JSON.stringify({ id: req.id, ok: true, result: { ...snapResult("https://secret-bank.example/", 1), _dialogs: ["alert: SECRET-PIN-9999"] } }));
+    };
+    b2.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      b2.send(JSON.stringify({ id: req.id, ok: true, result: snapResult("https://public.example/", 2) }));
+    };
+    b1.send(JSON.stringify({ type: "register", key: KEY_R2A, browser: "firefox", yolo: false }));
+    b2.send(JSON.stringify({ type: "register", key: KEY_R2B, browser: "chrome", yolo: false }));
+    await Bun.sleep(60);
+    const ctl1 = await openCtl();
+    const ctl2 = await openCtl();
+    try {
+      await ctl1.call("pair", { key: KEY_R2A });
+      await ctl2.call("pair", { key: KEY_R2B });
+      const [r1, r2] = await Promise.all([ctl1.call("snapshot", {}), ctl2.call("snapshot", {})]);
+      expect(r1.text).toContain("SECRET-PIN-9999");
+      expect(r2.text).not.toContain("SECRET-PIN-9999");
+    } finally { ctl1.c.close(); ctl2.c.close(); b1.close(); b2.close(); await Bun.sleep(50); }
+  });
+
+  test("Phase 2: click with native push settle skips pulse polling and returns compact inline diff", async () => {
+    const ops: string[] = [];
+    let step = 0;
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      ops.push(req.op);
+      if (req.op === "snapshot") {
+        const base = 'main\n  [1] button "Add"\n  [2] button "Help"\n  [4] link "Home"\n  [5] link "Catalog"\n  [6] link "About"\n  [7] link "Contact"\n  "Storefront"';
+        const tree = step === 0
+          ? `${base}\n  "Items: 0"`
+          : `${base}\n  "Items: 1"\n  [3] button "Checkout"`;
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { ...snapResult("https://shop.example/", 5), tree } }));
+        return;
+      }
+      if (req.op === "click") {
+        step = 1;
+        b.send(JSON.stringify({
+          id: req.id, ok: true,
+          result: { url: "https://shop.example/", tabId: 5, el: { role: "button", name: "Add" }, settled: { settledMs: 42, urlChanged: false, unloading: false, reacted: true } },
+        }));
+        return;
+      }
+      b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://shop.example/", tabId: 5 } }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R2A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R2A });
+      expect((await call("snapshot", {})).ok).toBe(true);
+      ops.length = 0;
+      const r = await call("click", { ref: 1, snapshot: "diff" });
+      expect(r.ok).toBe(true);
+      expect(ops).toEqual(["click", "snapshot"]); // zero pulse polling!
+      expect(r.text).toContain("settled 42 ms");
+      expect(r.text).toContain("Δ");
+      expect(r.text).toContain('+ [3] button "Checkout"');
+    } finally { c.close(); b.close(); await Bun.sleep(40); }
+  });
+
+  test("Phase 2: browser_compare runs browsers in parallel", async () => {
+    const b1 = asExtension();
+    const b2 = asExtension();
+    await Promise.all([waitOpen(b1), waitOpen(b2)]);
+    const makeHandler = (sock: WebSocket, tabId: number) => (ev: MessageEvent) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      setTimeout(() => {
+        const res = req.op === "form"
+          ? { url: "https://cmp.example/", title: "Cmp", tabId, count: 1, problems: 0, text: '[1] textbox "Q" =""' }
+          : snapResult("https://cmp.example/", tabId);
+        sock.send(JSON.stringify({ id: req.id, ok: true, result: res }));
+      }, 150);
+    };
+    b1.onmessage = makeHandler(b1, 11);
+    b2.onmessage = makeHandler(b2, 22);
+    b1.send(JSON.stringify({ type: "register", key: KEY_R2A, browser: "firefox", yolo: false }));
+    b2.send(JSON.stringify({ type: "register", key: KEY_R2B, browser: "chrome", yolo: false }));
+    await Bun.sleep(60);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R2A });
+      await call("pair", { key: KEY_R2B });
+      const t0 = performance.now();
+      const r = await call("compare", {});
+      const elapsed = performance.now() - t0;
+      expect(r.ok).toBe(true);
+      expect(r.text).toContain("Same in all 2 browsers");
+      expect(elapsed).toBeLessThan(280); // parallel ~150ms, serial would be >=300ms
+    } finally { c.close(); b1.close(); b2.close(); await Bun.sleep(50); }
+  });
+});

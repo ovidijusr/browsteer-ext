@@ -42,8 +42,8 @@ function benchDomSnapshot() {
   g.window = win; g.document = doc; g.Element = win.Element; g.HTMLElement = win.HTMLElement; g.Node = win.Node;
 
   const counts = { getComputedStyle: 0, getBoundingClientRect: 0, matches: 0, querySelector: 0, closest: 0 };
-  const origGCS = win.getComputedStyle.bind(win);
-  const wrappedGCS = (el: any, pseudo?: any) => { counts.getComputedStyle++; return origGCS(el, pseudo); };
+  const origGCS = win.getComputedStyle.bind(win) as (el: any, pseudo?: any) => any;
+  const wrappedGCS = (el: any, pseudo?: any) => { counts.getComputedStyle++; return pseudo !== undefined ? origGCS(el, pseudo) : origGCS(el); };
   (win as any).getComputedStyle = wrappedGCS;
   g.getComputedStyle = wrappedGCS;
 

@@ -55,28 +55,40 @@ export function isArmed(s: Settings, now = Date.now()): boolean {
 }
 
 // ── Sites ────────────────────────────────────────────────────────────────────
+function normHost(host: string | undefined | null): string | null {
+  if (!host) return null;
+  const h = host.toLowerCase().replace(/\.+$/, "");
+  return h || null;
+}
 /** Host of a web address, or null for anything that is not http(s). */
 export function hostOf(url: string | undefined | null): string | null {
-  try { const u = new URL(String(url)); return /^https?:$/.test(u.protocol) ? u.hostname.toLowerCase() : null; } catch { return null; }
+  try {
+    const u = new URL(String(url));
+    if (!/^https?:$/.test(u.protocol)) return null;
+    return normHost(u.hostname);
+  } catch { return null; }
 }
 /** An entry covers its own host and every subdomain of it. */
 export function covers(entry: string, host: string): boolean {
-  const e = entry.toLowerCase().replace(/^\*?\./, "");
-  return !!e && (host === e || host.endsWith(`.${e}`));
+  const e = entry.toLowerCase().replace(/^\*?\./, "").replace(/\.+$/, "");
+  const h = host.toLowerCase().replace(/\.+$/, "");
+  return !!e && !!h && (h === e || h.endsWith(`.${e}`));
 }
 export function siteAllowed(s: Settings, host: string | null): boolean {
-  if (!host) return false;
-  if (s.block.some((e) => covers(e, host))) return false; // a block always wins, even in YOLO
-  return s.yolo || s.siteMode === "block" || s.allow.some((e) => covers(e, host));
+  const h = normHost(host);
+  if (!h) return false;
+  if (s.block.some((e) => covers(e, h))) return false; // a block always wins, even in YOLO
+  return s.yolo || s.siteMode === "block" || s.allow.some((e) => covers(e, h));
 }
 
 // ── Read-only ────────────────────────────────────────────────────────────────
-const READS = new Set(["snapshot", "links", "form", "href", "scan", "read", "html", "options", "pulse", "tabs", "requests", "pageFetch", "fetch", "waitFor", "fetchBatch"]);
+const READS = new Set(["snapshot", "links", "form", "href", "scan", "read", "html", "options", "pulse", "tabs", "requests", "pageFetch", "fetch", "waitFor", "fetchBatch", "batch"]);
 /** Does this op change the page, or anything on the site? */
 export function isWrite(op: string, params: any): boolean {
   if (!READS.has(op)) return true;
   if (op === "fetch" || op === "pageFetch") { const m = String(params?.method ?? "GET").toUpperCase(); return m !== "GET" && m !== "HEAD"; }
   if (op === "fetchBatch") return Array.isArray(params?.items) && params.items.some((it: any) => { const m = String(it?.method ?? "GET").toUpperCase(); return m !== "GET" && m !== "HEAD"; });
+  if (op === "batch") return !Array.isArray(params?.steps) || params.steps.some((s: any) => s?.op !== "read");
   return false;
 }
 
@@ -85,12 +97,24 @@ export function isWrite(op: string, params: any): boolean {
 export const TAB_OPS = new Set(["openTab", "closeTab", "focusTab"]);
 
 // ── YOLO ─────────────────────────────────────────────────────────────────────
+const WEB_HOST_OPS = new Set([
+  "navigate", "fetch", "pageFetch", "snapshot", "click", "fill", "type", "select",
+  "press", "upload", "batch", "waitFor", "read", "html", "links", "form", "scan",
+  "options", "href", "pick", "dialogs",
+]);
 /**
  * The few things YOLO mode still refuses. Everything else is allowed: any site,
  * any time, any tab. Return a refusal for Claude to relay, or null to allow.
  */
 export function yoloRefusal(s: Settings, op: string, params: any, host: string | null): string | null {
-  if (host && s.block.some((e) => covers(e, host))) return `${host} is on the user's blocked list. Even in YOLO mode Browsteer will not read or operate it.`;
+  const effectiveHost = normHost(
+    op === "openTab"
+      ? (host ?? (params?.url && params.url !== "about:blank" ? hostOf(params.url) : null))
+      : host,
+  );
+  if (effectiveHost && s.block.some((e) => covers(e, effectiveHost))) return `${effectiveHost} is on the user's blocked list. Even in YOLO mode Browsteer will not read or operate it.`;
+  const needsWebHost = WEB_HOST_OPS.has(op) || (op === "openTab" && Boolean(params?.url) && params.url !== "about:blank");
+  if (needsWebHost && !effectiveHost) return "This address is not a web page Browsteer can work on. Even in YOLO mode only http(s) web pages are allowed.";
   return null;
 }
 
@@ -106,12 +130,13 @@ export function refusal(s: Settings, op: string, params: any, host: string | nul
     return "Browsteer is locked in this browser. Ask the user to open the page, click the Browsteer button and choose “Allow Claude on …” for that site.";
   if (s.readOnly && isWrite(op, params))
     return `This browser is in read-only mode, so '${op}' is refused. Reading (snapshot, read, links, form) still works. The user can turn off “Read only” in the Browsteer popup.`;
-  if (op === "tabs" || op === "requests" || (op === "fetchBatch" && host === null)) return null; // filtered per entry instead
-  if (!siteAllowed(s, host)) {
-    if (!host) return "This address is not a web page Browsteer can work on.";
-    return s.block.some((e) => covers(e, host))
-      ? `${host} is on the user's blocked list. Browsteer will not read or operate it.`
-      : `${host} is not on the user's allowed list. Ask the user to open that page, then choose “Allow Claude on ${host}” in the Browsteer popup.`;
+  const h = normHost(host);
+  if (op === "tabs" || op === "requests" || (op === "fetchBatch" && h === null)) return null; // filtered per entry instead
+  if (!siteAllowed(s, h)) {
+    if (!h) return "This address is not a web page Browsteer can work on.";
+    return s.block.some((e) => covers(e, h))
+      ? `${h} is on the user's blocked list. Browsteer will not read or operate it.`
+      : `${h} is not on the user's allowed list. Ask the user to open that page, then choose “Allow Claude on ${h}” in the Browsteer popup.`;
   }
   return null;
 }

@@ -437,3 +437,157 @@ describe("passwords stay in the page", () => {
     expect(formReport(doc, {}).text).not.toContain("hunter2secret");
   });
 });
+
+describe("stable monotonic lifetime refs (C1)", () => {
+  const refFor = (tree: string, label: string): number => {
+    const line = lines(tree).find((l) => /\[\d+\]/.test(l) && l.includes(`"${label}"`));
+    expect(line).toBeDefined();
+    return Number(line!.match(/\[(\d+)\]/)![1]);
+  };
+
+  test("same element keeps its ref across snapshots, new elements get higher refs, removed refs are never reused", () => {
+    const doc = docOf(
+      `<body><main><button id="a">First</button><button id="b">Second</button><button id="c">Third</button></main></body>`,
+      "https://app.example/list",
+    );
+    const s1 = snapshot(doc);
+    const refA1 = refFor(s1.tree, "First");
+    const refB1 = refFor(s1.tree, "Second");
+    const refC1 = refFor(s1.tree, "Third");
+    expect([refA1, refB1, refC1]).toEqual([1, 2, 3]);
+    expect(getRef(refB1)?.id).toBe("b");
+
+    // Mutate DOM: remove Second (#b) and prepend a brand-new button (#d) before First (#a).
+    doc.getElementById("b")!.remove();
+    const d = doc.createElement("button");
+    d.id = "d";
+    d.textContent = "Inserted";
+    doc.querySelector("main")!.prepend(d);
+
+    const s2 = snapshot(doc);
+    const refD2 = refFor(s2.tree, "Inserted");
+    const refA2 = refFor(s2.tree, "First");
+    const refC2 = refFor(s2.tree, "Third");
+
+    // Surviving elements keep their exact lifetime refs.
+    expect(refA2).toBe(refA1);
+    expect(refC2).toBe(refC1);
+    // Newly inserted element gets a strictly higher ref (never reusing removed ref 2!).
+    expect(refD2).toBeGreaterThan(refC1);
+    expect(refD2).not.toBe(refB1);
+    // Stale ref from the removed element must not resolve to any element.
+    expect(getRef(refB1)).toBeUndefined();
+    expect(getRef(refD2)?.id).toBe("d");
+    expect(getRef(refA2)?.id).toBe("a");
+  });
+
+  test("formReport shares lifetime refs with snapshot on the same document", () => {
+    const doc = docOf(
+      `<body><form><label for="n">Name</label><input id="n" value="Ada"><button type="submit">Go</button></form></body>`,
+      "https://app.example/form",
+    );
+    const s1 = snapshot(doc);
+    const inputRef = refFor(s1.tree, "Name");
+    const submitRef = refFor(s1.tree, "Go");
+
+    const f1 = formReport(doc);
+    expect(f1.text).toContain(`[${inputRef}] textbox "Name"`);
+    expect(f1.text).toContain(`submit [${submitRef}] "Go"`);
+    expect(getRef(inputRef)?.id).toBe("n");
+  });
+});
+
+describe("bounded snapshots (maxChars & viewportOnly)", () => {
+  test("maxChars truncates cleanly at a newline boundary with guidance notice", () => {
+    const doc = docOf(searchResultsPage(20), SEARCH_URL);
+    const full = snapshot(doc, { maxChars: 100_000 });
+    expect(full.truncated).toBeUndefined();
+    expect(full.tree.length).toBeGreaterThan(400);
+
+    const cut = snapshot(doc, { maxChars: 300 });
+    expect(cut.truncated).toBe(true);
+    expect(cut.totalChars).toBe(full.tree.length);
+    expect(cut.tree).toContain("⚠ truncated at ");
+    expect(cut.tree).toContain(`of ${full.tree.length} chars — scope with ref, pass viewportOnly:true, or save a filter`);
+    // Body before the notice must be strictly <= maxChars and cut cleanly at a line boundary.
+    const body = cut.tree.split("\n⚠ truncated at ")[0];
+    expect(body.length).toBeLessThanOrEqual(300);
+    expect(full.tree.startsWith(body + "\n")).toBe(true);
+  });
+
+  test("viewportOnly skips offscreen leaves while keeping onscreen elements and their ancestors", () => {
+    const doc = docOf(
+      `<body><main>
+        <section id="above"><button id="b-above">Above</button></section>
+        <section id="in"><button id="b-in">Visible</button></section>
+        <section id="below"><button id="b-below">Below</button></section>
+      </main></body>`,
+      "https://app.example/scroll",
+    );
+    const win = doc.defaultView as any;
+    win.innerHeight = 600;
+    const rectFor = (top: number, height: number) => ({
+      x: 0, y: top, top, left: 0, right: 200, bottom: top + height, width: 200, height,
+    });
+    (doc.body as any).getBoundingClientRect = () => rectFor(0, 2000);
+    (doc.getElementById("above") as any).getBoundingClientRect = () => rectFor(-300, 100);
+    (doc.getElementById("b-above") as any).getBoundingClientRect = () => rectFor(-280, 40);
+    (doc.getElementById("in") as any).getBoundingClientRect = () => rectFor(100, 100);
+    (doc.getElementById("b-in") as any).getBoundingClientRect = () => rectFor(120, 40);
+    (doc.getElementById("below") as any).getBoundingClientRect = () => rectFor(900, 100);
+    (doc.getElementById("b-below") as any).getBoundingClientRect = () => rectFor(920, 40);
+
+    const r = snapshot(doc, { viewportOnly: true });
+    expect(r.tree).toContain('button "Visible"');
+    expect(r.tree).toContain("main");
+    expect(r.tree).not.toContain("Above");
+    expect(r.tree).not.toContain("Below");
+  });
+});
+
+describe("quote escaping and visibility edge cases", () => {
+  test("escapes quotes in element names so button text cannot spoof snapshot syntax", () => {
+    const doc = docOf(
+      `<body><button>Say "delete" now</button><a href="/x">Click "here"</a></body>`,
+      "https://app.example/quotes",
+    );
+    const r = snapshot(doc);
+    expect(r.tree).toContain('button "Say \\"delete\\" now"');
+    expect(r.tree).toContain('link "Click \\"here\\""');
+  });
+
+  test("layoutCache does not permanently cache false when body starts 0x0 during SPA mount", () => {
+    const doc = docOf(
+      `<body><button id="real">Live</button><button id="ghost">Zero</button></body>`,
+      "https://app.example/spa",
+    );
+    // Initial mount: body reports 0x0 (headless / pre-layout)
+    (doc.body as any).getBoundingClientRect = () => ({ x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 });
+    (doc.getElementById("real") as any).getBoundingClientRect = () => ({ x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 30, width: 100, height: 30 });
+    (doc.getElementById("ghost") as any).getBoundingClientRect = () => ({ x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 });
+
+    const beforeMount = snapshot(doc);
+    expect(beforeMount.tree).toContain('"Zero"');
+
+    // SPA mounts and body now has real layout dimensions
+    (doc.body as any).getBoundingClientRect = () => ({ x: 0, y: 0, top: 0, left: 0, right: 1024, bottom: 768, width: 1024, height: 768 });
+    const afterMount = snapshot(doc);
+    expect(afterMount.tree).toContain('"Live"');
+    expect(afterMount.tree).not.toContain('"Zero"');
+  });
+
+  test("visibility:hidden hides its own text/controls but allows visibility:visible descendants, while opacity:0 hides subtree", () => {
+    const doc = docOf(
+      `<body>
+        <div style="visibility:hidden">Hidden text<button>Hidden btn</button><button style="visibility:visible">Shown btn</button></div>
+        <div style="opacity:0"><button>Invisible btn</button></div>
+      </body>`,
+      "https://app.example/vis",
+    );
+    const r = snapshot(doc);
+    expect(r.tree).toContain('button "Shown btn"');
+    expect(r.tree).not.toContain("Hidden text");
+    expect(r.tree).not.toContain("Hidden btn");
+    expect(r.tree).not.toContain("Invisible btn");
+  });
+});

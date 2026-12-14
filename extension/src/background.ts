@@ -8,7 +8,7 @@
 // except the pairing key (storage) — the link is simply re-established.
 import { ext, isFirefox } from "./ext";
 import { siteOf } from "./site";
-import { DEFAULT_SETTINGS, alwaysOnPatch, armUntil, KEY_RE, genKey, hostOf, isArmed, refusal, siteAllowed, type Settings } from "./policy";
+import { DEFAULT_SETTINGS, alwaysOnPatch, armUntil, covers, KEY_RE, genKey, hostOf, isArmed, refusal, siteAllowed, type Settings } from "./policy";
 import type { JevState } from "./keyview";
 import { REPLY, hubMessage, readTargeting } from "./targeting";
 
@@ -145,33 +145,50 @@ type ReqEntry = { id: string; tabId: number; ts: number; method: string; url: st
 const REQ_MAX = 300;
 const reqLog: ReqEntry[] = [];
 const reqById = new Map<string, ReqEntry>();
-// Per-tab in-flight request tracking (for networkIdleMs) and content-script readiness waiters.
-const inflightByTab = new Map<number, Set<string>>();
-const idleWaiters = new Map<number, Set<() => void>>();
-const readyWaiters = new Map<number, Set<() => void>>();
+// Per-tab in-flight request tracking (for networkIdleMs / settle) and readiness waiters.
+const INFLIGHT_STALE_MS = 15_000;
+const inflightByTab = new Map<number, Map<string, number>>();
+const idleWaiters = new Map<number, Set<(closed?: boolean) => void>>();
+type TabReadyEvent = { kind: "contentReady" | "loading" | "complete" | "removed"; url?: string };
+const readyWaiters = new Map<number, Set<(ev: TabReadyEvent) => void>>();
+const mutationWaiters = new Map<number, Set<() => void>>();
 
-function notifyIdle(tabId: number) {
+function pruneInflight(tabId: number, now = Date.now()): Map<string, number> | undefined {
+  const map = inflightByTab.get(tabId);
+  if (!map) return undefined;
+  for (const [id, ts] of map) {
+    if (now - ts > INFLIGHT_STALE_MS) map.delete(id);
+  }
+  if (map.size === 0) {
+    inflightByTab.delete(tabId);
+    return undefined;
+  }
+  return map;
+}
+
+function notifyIdle(tabId: number, closed = false) {
   const waiters = idleWaiters.get(tabId);
   if (!waiters) return;
-  for (const fn of [...waiters]) fn();
+  for (const fn of [...waiters]) fn(closed);
 }
 
 function finishInflight(tabId: number, requestId: string) {
-  const set = inflightByTab.get(tabId);
-  if (!set || !set.delete(requestId)) return;
-  if (set.size === 0) {
-    inflightByTab.delete(tabId);
-    notifyIdle(tabId);
-  }
+  const map = inflightByTab.get(tabId);
+  if (!map) return;
+  const deleted = map.delete(requestId);
+  const remaining = pruneInflight(tabId);
+  if (deleted || !remaining) notifyIdle(tabId);
 }
 
 function waitNetworkIdle(tabId: number, idleMs: number, timeoutMs: number): Promise<void> {
   return new Promise((resolve, reject) => {
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let staleTimer: ReturnType<typeof setTimeout> | null = null;
     let done = false;
     const cleanup = () => {
       done = true;
       if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      if (staleTimer) { clearTimeout(staleTimer); staleTimer = null; }
       clearTimeout(overallTimer);
       const set = idleWaiters.get(tabId);
       if (set) {
@@ -179,13 +196,29 @@ function waitNetworkIdle(tabId: number, idleMs: number, timeoutMs: number): Prom
         if (set.size === 0) idleWaiters.delete(tabId);
       }
     };
-    const check = () => {
+    const check = (closed?: boolean) => {
       if (done) return;
-      const count = inflightByTab.get(tabId)?.size ?? 0;
-      if (count > 0) {
+      if (closed) {
+        cleanup();
+        reject(new Error(`Tab ${tabId} was closed while waiting for network idle.`));
+        return;
+      }
+      const now = Date.now();
+      const map = pruneInflight(tabId, now);
+      const count = map?.size ?? 0;
+      if (count > 0 && map) {
         if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-      } else if (!idleTimer) {
-        idleTimer = setTimeout(() => { cleanup(); resolve(); }, idleMs);
+        if (!staleTimer) {
+          let oldest = now;
+          for (const ts of map.values()) if (ts < oldest) oldest = ts;
+          const wait = Math.max(50, oldest + INFLIGHT_STALE_MS - now + 10);
+          staleTimer = setTimeout(() => { staleTimer = null; check(); }, wait);
+        }
+      } else {
+        if (staleTimer) { clearTimeout(staleTimer); staleTimer = null; }
+        if (!idleTimer) {
+          idleTimer = setTimeout(() => { cleanup(); resolve(); }, idleMs);
+        }
       }
     };
     const overallTimer = setTimeout(() => {
@@ -199,11 +232,14 @@ function waitNetworkIdle(tabId: number, idleMs: number, timeoutMs: number): Prom
   });
 }
 
-function markTabReady(tabId: number) {
+function notifyTabEvent(tabId: number, ev: TabReadyEvent) {
   const waiters = readyWaiters.get(tabId);
   if (!waiters) return;
-  readyWaiters.delete(tabId);
-  for (const fn of waiters) fn();
+  for (const fn of [...waiters]) fn(ev);
+}
+
+function markTabReady(tabId: number, url?: string) {
+  notifyTabEvent(tabId, { kind: "complete", url });
 }
 
 function waitTabReady(tabId: number, timeoutMs = 8000): Promise<boolean> {
@@ -215,35 +251,103 @@ function waitTabReady(tabId: number, timeoutMs = 8000): Promise<boolean> {
       clearTimeout(timer);
       const set = readyWaiters.get(tabId);
       if (set) {
-        set.delete(onReady);
+        set.delete(onEvent);
         if (set.size === 0) readyWaiters.delete(tabId);
       }
       resolve(ready);
     };
-    const onReady = () => finish(true);
+    const onEvent = (ev: TabReadyEvent) => {
+      if (ev.kind === "removed") finish(false);
+      else if (ev.kind === "contentReady" || ev.kind === "complete") finish(true);
+    };
     const timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
     let set = readyWaiters.get(tabId);
     if (!set) { set = new Set(); readyWaiters.set(tabId, set); }
-    set.add(onReady);
+    set.add(onEvent);
   });
 }
 
-ext.tabs.onUpdated.addListener((tabId, info) => {
-  if (info.status === "complete") markTabReady(tabId);
+function normalizeNoHash(u: string): string {
+  try { const x = new URL(u); x.hash = ""; return x.href; } catch { return noHash(u); }
+}
+
+function sameHostPath(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  try {
+    const ua = new URL(a), ub = new URL(b);
+    return ua.hostname.toLowerCase() === ub.hostname.toLowerCase() && ua.pathname === ub.pathname;
+  } catch {
+    return false;
+  }
+}
+
+function waitNavigationReady(tabId: number, targetUrl: string, prevUrl: string, timeoutMs = 8000): Promise<boolean> {
+  return new Promise((resolve) => {
+    let done = false;
+    let sawLoading = false;
+    const prevNorm = normalizeNoHash(prevUrl);
+    const finish = (ready: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      const set = readyWaiters.get(tabId);
+      if (set) {
+        set.delete(onEvent);
+        if (set.size === 0) readyWaiters.delete(tabId);
+      }
+      resolve(ready);
+    };
+    const onEvent = (ev: TabReadyEvent) => {
+      if (ev.kind === "removed") { finish(false); return; }
+      if (ev.kind === "loading") { sawLoading = true; return; }
+      if (ev.kind === "contentReady") {
+        if (sawLoading || (sameHostPath(ev.url, targetUrl) && normalizeNoHash(ev.url ?? "") !== prevNorm)) {
+          finish(true);
+        }
+        return;
+      }
+      if (ev.kind === "complete") {
+        if (sawLoading) finish(true);
+      }
+    };
+    const timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
+    let set = readyWaiters.get(tabId);
+    if (!set) { set = new Set(); readyWaiters.set(tabId, set); }
+    set.add(onEvent);
+  });
+}
+
+ext.tabs.onUpdated.addListener((tabId, info, tab) => {
+  const url = info.url ?? tab?.url;
+  if (info.status === "loading") notifyTabEvent(tabId, { kind: "loading", url });
+  else if (info.status === "complete") notifyTabEvent(tabId, { kind: "complete", url });
 });
 ext.tabs.onRemoved.addListener((tabId) => {
   inflightByTab.delete(tabId);
-  idleWaiters.delete(tabId);
-  readyWaiters.delete(tabId);
+  const idle = idleWaiters.get(tabId);
+  if (idle) {
+    idleWaiters.delete(tabId);
+    for (const fn of [...idle]) fn(true);
+  }
+  const ready = readyWaiters.get(tabId);
+  if (ready) {
+    readyWaiters.delete(tabId);
+    for (const fn of [...ready]) fn({ kind: "removed" });
+  }
+  const mut = mutationWaiters.get(tabId);
+  if (mut) {
+    mutationWaiters.delete(tabId);
+    for (const fn of [...mut]) fn();
+  }
 });
 
 try {
   ext.webRequest.onBeforeRequest.addListener(
     (d: any) => {
       if (d.tabId >= 0) {
-        let set = inflightByTab.get(d.tabId);
-        if (!set) { set = new Set(); inflightByTab.set(d.tabId, set); }
-        set.add(d.requestId);
+        let map = inflightByTab.get(d.tabId);
+        if (!map) { map = new Map(); inflightByTab.set(d.tabId, map); }
+        map.set(d.requestId, Date.now());
         notifyIdle(d.tabId);
       }
       if (d.tabId < 0 || !isArmed(settings) || !siteAllowed(settings, hostOf(d.url))) return;
@@ -289,6 +393,8 @@ async function targetTabId(params: any): Promise<number> {
   return activeTabId();
 }
 
+const DISCONNECT_RE = /Receiving end does not exist|Could not establish connection|message channel closed|disconnected port|Message manager disconnected|Promised response.*went out of scope/i;
+
 // No content script answered. Say why in terms Claude can act on, instead of the
 // browser's "Receiving end does not exist".
 async function unreachableTab(tabId: number, cause: any): Promise<string> {
@@ -297,40 +403,259 @@ async function unreachableTab(tabId: number, cause: any): Promise<string> {
   if (/^(about|chrome|edge|brave|moz-extension|chrome-extension|view-source|devtools):/.test(url) || /^https:\/\/(chromewebstore\.google\.com|addons\.mozilla\.org)\//.test(url)) {
     return `This tab (${url}) is a browser page that extensions cannot read. Switch to a normal web page, or browser_navigate to one.`;
   }
-  if (!/Receiving end does not exist|Could not establish connection/i.test(String(cause?.message ?? cause))) return String(cause?.message ?? cause);
+  if (!DISCONNECT_RE.test(String(cause?.message ?? cause))) return String(cause?.message ?? cause);
   return `The page in this tab (${url || "unknown"}) has not loaded Browsteer yet — it is still loading, or was open before the extension was installed/updated. Wait briefly with browser_wait_for, or reload the tab only if it was already open before install.`;
+}
+
+// ── Push-based click settle (background-side, unthrottled) ───────────────────
+const SETTLE_QUIET_MS = 60;
+const SETTLE_NOREACT_MS = 180;
+
+interface SettleOutcome {
+  settledMs: number;
+  urlChanged: boolean;
+  unloading: boolean;
+  reacted: boolean;
+  url: string;
+}
+
+interface SettleTracker {
+  awaitSettled(clickUrl: string): Promise<SettleOutcome>;
+  cancel(): void;
+}
+
+function startSettleTracker(tabId: number, startUrl: string, maxMs: number): SettleTracker {
+  const preInflight = new Set<string>(pruneInflight(tabId)?.keys() ?? []);
+  let reacted = false;
+  let unloading = false;
+  let url = startUrl;
+  let closed = false;
+  let active = true;
+  let onSignal: ((resetQuiet?: boolean) => void) | null = null;
+
+  const hasNewInflight = () => {
+    const map = pruneInflight(tabId);
+    if (!map) return false;
+    for (const id of map.keys()) {
+      if (!preInflight.has(id)) return true;
+    }
+    return false;
+  };
+
+  const onMut = () => {
+    if (!active) return;
+    reacted = true;
+    onSignal?.(true);
+  };
+
+  const onNet = (isClosed?: boolean) => {
+    if (!active) return;
+    if (isClosed) {
+      closed = true;
+      onSignal?.(false);
+      return;
+    }
+    if (hasNewInflight()) reacted = true;
+    onSignal?.(false);
+  };
+
+  const onUpd = (id: number, info: any, tab: any) => {
+    if (!active || id !== tabId) return;
+    if (info.url) {
+      url = info.url;
+      if (url !== startUrl) reacted = true;
+    } else if (tab?.url && tab.url !== startUrl) {
+      url = tab.url;
+      reacted = true;
+    }
+    if (info.status === "loading") {
+      unloading = true;
+      reacted = true;
+    }
+    onSignal?.(false);
+  };
+
+  const onRem = (id: number) => {
+    if (!active || id !== tabId) return;
+    closed = true;
+    onSignal?.(false);
+  };
+
+  let mSet = mutationWaiters.get(tabId);
+  if (!mSet) { mSet = new Set(); mutationWaiters.set(tabId, mSet); }
+  mSet.add(onMut);
+
+  let iSet = idleWaiters.get(tabId);
+  if (!iSet) { iSet = new Set(); idleWaiters.set(tabId, iSet); }
+  iSet.add(onNet);
+
+  ext.tabs.onUpdated.addListener(onUpd);
+  ext.tabs.onRemoved.addListener(onRem);
+
+  const detach = () => {
+    if (!active) return;
+    active = false;
+    onSignal = null;
+    const ms = mutationWaiters.get(tabId);
+    if (ms) { ms.delete(onMut); if (ms.size === 0) mutationWaiters.delete(tabId); }
+    const is = idleWaiters.get(tabId);
+    if (is) { is.delete(onNet); if (is.size === 0) idleWaiters.delete(tabId); }
+    ext.tabs.onUpdated.removeListener(onUpd);
+    ext.tabs.onRemoved.removeListener(onRem);
+  };
+
+  const waitNavDone = async () => {
+    const readyP = waitTabReady(tabId, Math.min(maxMs + 2000, 5000));
+    const cur = await ext.tabs.get(tabId).catch(() => null);
+    if (cur?.status === "complete") markTabReady(tabId, cur.url);
+    await readyP;
+  };
+
+  return {
+    cancel: detach,
+    async awaitSettled(clickUrl: string): Promise<SettleOutcome> {
+      const t0 = Date.now();
+      if (clickUrl && clickUrl !== startUrl) {
+        url = clickUrl;
+        reacted = true;
+      }
+      if (hasNewInflight()) reacted = true;
+
+      if (closed) {
+        detach();
+        return { settledMs: Date.now() - t0, urlChanged: url !== startUrl, unloading, reacted, url };
+      }
+
+      if (unloading) {
+        detach();
+        await waitNavDone();
+        const finalUrl = (await ext.tabs.get(tabId).catch(() => null))?.url || url;
+        return { settledMs: Date.now() - t0, urlChanged: finalUrl !== startUrl, unloading: true, reacted: true, url: finalUrl };
+      }
+
+      await new Promise<void>((resolve) => {
+        let done = false;
+        let quietTimer: ReturnType<typeof setTimeout> | null = null;
+        let noReactTimer: ReturnType<typeof setTimeout> | null = null;
+        let maxTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const finish = () => {
+          if (done) return;
+          done = true;
+          if (quietTimer) { clearTimeout(quietTimer); quietTimer = null; }
+          if (noReactTimer) { clearTimeout(noReactTimer); noReactTimer = null; }
+          if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
+          detach();
+          resolve();
+        };
+
+        const evaluate = (resetQuiet = false) => {
+          if (done) return;
+          if (closed || unloading) { finish(); return; }
+          const pendingXhr = hasNewInflight();
+          if (pendingXhr) reacted = true;
+          if (url !== startUrl && !pendingXhr) { finish(); return; }
+          if (reacted) {
+            if (noReactTimer) { clearTimeout(noReactTimer); noReactTimer = null; }
+            if (pendingXhr) {
+              if (quietTimer) { clearTimeout(quietTimer); quietTimer = null; }
+            } else if (resetQuiet || !quietTimer) {
+              if (quietTimer) clearTimeout(quietTimer);
+              quietTimer = setTimeout(finish, SETTLE_QUIET_MS);
+            }
+          }
+        };
+
+        onSignal = evaluate;
+        maxTimer = setTimeout(finish, Math.max(50, maxMs));
+        if (!reacted) {
+          noReactTimer = setTimeout(() => {
+            if (!reacted && !hasNewInflight() && url === startUrl && !unloading) finish();
+          }, Math.min(SETTLE_NOREACT_MS, Math.max(50, maxMs)));
+        }
+        evaluate(false);
+      });
+
+      if (unloading && !closed) {
+        await waitNavDone();
+      }
+      const finalUrl = closed ? url : ((await ext.tabs.get(tabId).catch(() => null))?.url || url);
+      return {
+        settledMs: Date.now() - t0,
+        urlChanged: finalUrl !== startUrl,
+        unloading,
+        reacted: reacted || finalUrl !== startUrl,
+        url: finalUrl,
+      };
+    },
+  };
 }
 
 // ── Redirects, one checked hop at a time ─────────────────────────────────────
 // Letting fetch follow redirects would send the user's cookies, and whatever is
 // in the address, wherever the site points: an open redirect on an allowed site
-// reaches every other site. So each request stops at a redirect; the webRequest
-// observer reads where it points; that address goes through the same checks as
-// the first one (allowed, not blocked, same site as the session) and only then
-// is requested. A hop that fails a check is never sent.
+// reaches every other site (including blocked sites or non-http(s) schemes). So
+// each request stops at a redirect; the webRequest observer reads where it points;
+// that address goes through our checks and only then is requested. A hop that
+// fails a check is never sent.
 const MAX_HOPS = 5;
+const MAX_FETCH_BYTES = 10 * 1024 * 1024;
+const TEXT_MIME_RE = /^(text\/|application\/(json|xml|javascript|x-www-form-urlencoded)|.*\+(json|xml))/i;
 const noHash = (u: string) => u.split("#")[0];
-async function followSafely<T>(start: string, check: (url: string) => void, run: (url: string) => Promise<T>): Promise<T> {
+
+interface FollowReq {
+  method: string;
+  headers: Record<string, string>;
+  body?: string;
+}
+
+async function followSafely<T>(
+  start: string,
+  init: FollowReq,
+  check: (url: string) => void,
+  run: (url: string, req: FollowReq) => Promise<T>,
+  filterTabId?: number,
+): Promise<T> {
   let url = start;
+  let method = init.method;
+  let headers: Record<string, string> = { ...(init.headers ?? {}) };
+  let body = method === "GET" || method === "HEAD" ? undefined : init.body;
   for (let hop = 0; hop <= MAX_HOPS; hop++) {
     if (hop) {
       try { check(url); }
       catch (e: any) { throw new Error(`The address redirects to ${url}, which was not requested: ${String(e?.message ?? e)}`); }
     }
-    let next: string | null = null;
+    let next: { url: string; status: number } | null = null;
     const seen = (d: any) => {
+      if (filterTabId !== undefined && d.tabId !== filterTabId) return;
       if (noHash(d.url) !== noHash(url) || d.statusCode < 300 || d.statusCode >= 400) return;
       const loc = (d.responseHeaders ?? []).find((h: any) => h.name.toLowerCase() === "location")?.value;
-      if (loc) try { next = new URL(loc, d.url).href; } catch {}
+      if (loc) try { next = { url: new URL(loc, d.url).href, status: d.statusCode }; } catch {}
     };
     ext.webRequest.onHeadersReceived.addListener(seen, { urls: ["<all_urls>"] }, ["responseHeaders"]);
     try {
-      return await run(url);
+      return await run(url, { method, headers, body });
     } catch (e: any) {
       // The observer's event can arrive a moment after the request is rejected.
-      for (let i = 0; i < 10 && !next; i++) await new Promise((r) => setTimeout(r, 30));
+      for (let i = 0; i < 4 && !next; i++) await new Promise((r) => setTimeout(r, 15));
       if (!next) throw new Error(`The request to ${url} failed (${String(e?.message ?? e)}).`);
-      url = next;
+      const hopNext = next as { url: string; status: number };
+      // On 302/303 downgrade POST to GET (and drop body); on 303 downgrade any non-GET/HEAD.
+      if (((hopNext.status === 302 || hopNext.status === 303) && method === "POST") || (hopNext.status === 303 && method !== "GET" && method !== "HEAD")) {
+        method = "GET";
+        body = undefined;
+      }
+      // Strip Authorization header if the redirect changes origin.
+      try {
+        if (new URL(hopNext.url).origin !== new URL(url).origin) {
+          const cleaned: Record<string, string> = {};
+          for (const [k, v] of Object.entries(headers)) {
+            if (k.toLowerCase() !== "authorization") cleaned[k] = v;
+          }
+          headers = cleaned;
+        }
+      } catch {}
+      url = hopNext.url;
     } finally {
       ext.webRequest.onHeadersReceived.removeListener(seen);
     }
@@ -340,26 +665,50 @@ async function followSafely<T>(start: string, check: (url: string) => void, run:
 
 async function doFetch(
   item: { url?: string; method?: string; headers?: Record<string, string>; body?: string },
-  checkUrl: (url: string) => void,
-  followRedirects: boolean,
+  checkStart: (url: string) => void,
+  checkHop: (url: string) => void,
+  maxBytes?: number,
 ) {
   const startUrl = String(item?.url ?? "");
-  checkUrl(startUrl);
+  checkStart(startUrl);
   const method = String(item?.method ?? "GET").toUpperCase();
-  const one = (url: string, redirect: RequestRedirect) => fetch(url, {
-    method,
-    credentials: "include",
-    headers: item?.headers ?? {},
-    body: method === "GET" || method === "HEAD" ? undefined : item?.body,
-    redirect,
-  });
-  const res = followRedirects
-    ? await one(startUrl, "follow")
-    : await followSafely(startUrl, checkUrl, (u) => one(u, "error"));
-  const bytes = new Uint8Array(await res.arrayBuffer());
+  const res = await followSafely(
+    startUrl,
+    { method, headers: item?.headers ?? {}, body: item?.body },
+    checkHop,
+    (u, r) => fetch(u, {
+      method: r.method,
+      credentials: "include",
+      headers: r.headers,
+      body: r.body,
+      redirect: "error",
+    }),
+    -1,
+  );
+  const cl = Number(res.headers.get("content-length"));
+  if (Number.isFinite(cl) && cl > MAX_FETCH_BYTES) {
+    try { await res.body?.cancel(); } catch {}
+    throw new Error(`Response body is ${(cl / (1024 * 1024)).toFixed(1)} MB (limit 10 MB)`);
+  }
+  const fullBytes = new Uint8Array(await res.arrayBuffer());
+  if (fullBytes.length > MAX_FETCH_BYTES) {
+    throw new Error(`Response body is ${(fullBytes.length / (1024 * 1024)).toFixed(1)} MB (limit 10 MB)`);
+  }
+  const contentType = res.headers.get("content-type") ?? "";
+  let bytes = fullBytes;
+  if (maxBytes && maxBytes > 0 && TEXT_MIME_RE.test(contentType) && bytes.length > maxBytes) {
+    bytes = bytes.subarray(0, maxBytes);
+  }
   let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000) as unknown as number[]);
-  return { status: res.status, contentType: res.headers.get("content-type") ?? "", finalUrl: res.url, size: bytes.length, bodyBase64: btoa(bin) };
+  return {
+    status: res.status,
+    contentType,
+    finalUrl: res.url,
+    size: fullBytes.length,
+    ...(bytes.length < fullBytes.length ? { truncated: true } : {}),
+    bodyBase64: btoa(bin),
+  };
 }
 
 // ── WebSocket link ────────────────────────────────────────────────────────────
@@ -417,9 +766,15 @@ function connect() {
     try {
       await settingsReady;
       const gate = (host: string | null) => { const no = refusal(settings, req.op, req.params, host); if (no) throw new Error(no); };
+      const requireHttpHost = (url: string | undefined | null): string => {
+        const h = hostOf(url);
+        if (!h) throw new Error("This address is not a web page Browsteer can work on.");
+        return h;
+      };
       // One site per session: the bridge names the session's site with every request
       // and nothing is started on a tab, or sent to an address, that belongs to another.
       const lockSite: string | null = typeof req.params?.lockSite === "string" ? req.params.lockSite : null;
+      const locked = Boolean(lockSite && !settings.yolo);
       const sameSession = (url: string | undefined | null, what: string) => {
         if (settings.yolo) return; // YOLO: a session may roam
         if (lockSite && siteOf(url) && siteOf(url) !== lockSite)
@@ -428,9 +783,9 @@ function connect() {
       // browser-level ops (no content script needed)
       if (req.op === "tabs") {
         gate(null);
-        // Only tabs on allowed sites are listed; the rest are counted, not named.
+        // Only tabs on allowed sites (and the locked site when locked) are listed; the rest are counted, not named.
         const tabs = await ext.tabs.query({});
-        const mine = tabs.filter((t) => siteAllowed(settings, hostOf(t.url)));
+        const mine = tabs.filter((t) => siteAllowed(settings, hostOf(t.url)) && (!locked || siteOf(t.url) === lockSite));
         const list = mine.map((t) => ({ tabId: t.id, title: t.title, url: t.url, active: t.active }));
         ws?.send(JSON.stringify({ id: req.id, ok: true, result: { tabs: list, hidden: tabs.length - mine.length } }));
         return;
@@ -442,9 +797,16 @@ function connect() {
       if (req.op === "requests") {
         gate(null);
         const p = req.params ?? {};
-        let list = reqLog.filter((e) => (e.type === "xmlhttprequest" || p.all) && siteAllowed(settings, hostOf(e.url)));
+        let list = reqLog.filter((e) => (e.type === "xmlhttprequest" || p.all) && siteAllowed(settings, hostOf(e.url)) && (!locked || siteOf(e.url) === lockSite));
         if (p.tabId != null) list = list.filter((e) => e.tabId === p.tabId);
-        if (p.filter) { const re = new RegExp(String(p.filter), "i"); list = list.filter((e) => re.test(e.url)); }
+        if (p.filter) {
+          const rawFilter = String(p.filter);
+          if (rawFilter.length > 200) throw new Error("requests filter is too long (max 200 characters).");
+          let re: RegExp;
+          try { re = new RegExp(rawFilter, "i"); }
+          catch (e: any) { throw new Error(`Invalid requests filter regex: ${String(e?.message ?? e)}`); }
+          list = list.filter((e) => re.test(e.url));
+        }
         if (p.since) list = list.filter((e) => e.ts >= p.since);
         const out = list.slice(-(p.limit ?? 40));
         if (p.clear) { reqLog.length = 0; reqById.clear(); }
@@ -454,13 +816,28 @@ function connect() {
       // YOLO only (the gate refuses them otherwise): open, close and switch tabs.
       if (req.op === "openTab") {
         const url = String(req.params?.url ?? "about:blank");
-        if (url !== "about:blank") gate(hostOf(url)); else gate(null);
+        if (url !== "about:blank") gate(requireHttpHost(url)); else gate(null);
         const t = await ext.tabs.create({ url, active: req.params?.background !== true });
         let ready: boolean | undefined;
+        let finalUrl = t.url || url;
         if (url !== "about:blank" && req.params?.wait !== false && t.id != null) {
-          ready = await waitTabReady(t.id, Math.min(Math.max(100, Number(req.params?.timeoutMs ?? 8000) || 8000), 30_000));
+          const timeoutMs = Math.min(Math.max(100, Number(req.params?.timeoutMs ?? 8000) || 8000), 30_000);
+          const readyP = waitTabReady(t.id, timeoutMs);
+          // Fast/cached loads may already be complete (or have the content script ready)
+          // before waitTabReady was registered.
+          const cur = await ext.tabs.get(t.id).catch(() => null);
+          if (cur?.status === "complete" && cur.url && cur.url !== "about:blank") {
+            markTabReady(t.id, cur.url);
+          } else {
+            try {
+              const pl: any = await ext.tabs.sendMessage(t.id, { op: "pulse", params: {} });
+              if (pl?.ok && pl.result?.url && pl.result.url !== "about:blank") markTabReady(t.id, pl.result.url);
+            } catch {}
+          }
+          ready = await readyP;
+          finalUrl = (await ext.tabs.get(t.id).catch(() => null))?.url || finalUrl;
         }
-        ws?.send(JSON.stringify({ id: req.id, ok: true, result: { tabId: t.id, url, ...(ready !== undefined ? { ready } : {}) } }));
+        ws?.send(JSON.stringify({ id: req.id, ok: true, result: { tabId: t.id, url: finalUrl, ...(ready !== undefined ? { ready } : {}) } }));
         return;
       }
       if (req.op === "closeTab" || req.op === "focusTab") {
@@ -475,11 +852,10 @@ function connect() {
       }
       if (req.op === "fetch" && req.params?.fromPage) req.op = "pageFetch"; // run in the tab, as the page
       if (req.op === "fetch") {
-        const res = await doFetch(
-          req.params ?? {},
-          (u) => { gate(hostOf(u)); sameSession(u, "that address"); },
-          req.params?.followRedirects === true,
-        );
+        const followRedirects = req.params?.followRedirects === true;
+        const checkStart = (u: string) => { gate(requireHttpHost(u)); sameSession(u, "that address"); };
+        const checkHop = followRedirects ? (u: string) => { gate(requireHttpHost(u)); } : checkStart;
+        const res = await doFetch(req.params ?? {}, checkStart, checkHop);
         ws?.send(JSON.stringify({ id: req.id, ok: true, result: res }));
         return;
       }
@@ -488,6 +864,8 @@ function connect() {
         const items: any[] = Array.isArray(req.params?.items) ? req.params.items : [];
         const concurrency = Math.min(Math.max(1, Number(req.params?.concurrency ?? 6) || 6), 10);
         const followRedirects = req.params?.followRedirects === true;
+        const rawMaxItemBytes = Number(req.params?.maxItemBytes ?? 0);
+        const batchMaxItemBytes = Number.isFinite(rawMaxItemBytes) && rawMaxItemBytes > 0 ? Math.min(rawMaxItemBytes, MAX_FETCH_BYTES) : undefined;
         const results: any[] = new Array(items.length);
         let nextIdx = 0;
         const worker = async () => {
@@ -495,13 +873,23 @@ function connect() {
             const idx = nextIdx++;
             if (idx >= items.length) return;
             const item = items[idx] ?? {};
-            const checkItem = (u: string) => {
-              const no = refusal(settings, "fetch", item, hostOf(u));
+            const checkStart = (u: string) => {
+              const h = requireHttpHost(u);
+              const no = refusal(settings, "fetch", item, h);
               if (no) throw new Error(no);
               sameSession(u, "that address");
             };
+            const checkHop = followRedirects
+              ? (u: string) => {
+                  const h = requireHttpHost(u);
+                  const no = refusal(settings, "fetch", item, h);
+                  if (no) throw new Error(no);
+                }
+              : checkStart;
+            const itemCap = Number(item.maxBytes ?? 0);
+            const maxBytes = Number.isFinite(itemCap) && itemCap > 0 ? Math.min(itemCap, MAX_FETCH_BYTES) : batchMaxItemBytes;
             try {
-              const res = await doFetch(item, checkItem, followRedirects);
+              const res = await doFetch(item, checkStart, checkHop, maxBytes);
               results[idx] = { ok: true, url: item.url, ...res };
             } catch (e: any) {
               results[idx] = { ok: false, url: item?.url, error: String(e?.message ?? e) };
@@ -516,17 +904,26 @@ function connect() {
       // Where the tab is now decides whether it may be touched at all…
       let tabUrl = ""; try { tabUrl = (await ext.tabs.get(tabId)).url ?? ""; } catch {}
       if (req.op === "navigate") {
-        // …and for navigate the destination matters as well: a tab on a site the
-        // user has not allowed is not ours to move, wherever it would be sent.
-        if (hostOf(tabUrl)) { gate(hostOf(tabUrl)); sameSession(tabUrl, "this tab"); }
-        gate(hostOf(req.params?.url));
-        sameSession(req.params?.url, "that address");
+        const destUrl = String(req.params?.url ?? "");
+        // Allow navigating BACK to the session's lockSite even if tabUrl drifted off-site from a prior click.
+        const goingHome = Boolean(lockSite && !settings.yolo && siteOf(destUrl) === lockSite);
+        if (hostOf(tabUrl) && !goingHome) { gate(hostOf(tabUrl)); sameSession(tabUrl, "this tab"); }
+        gate(requireHttpHost(destUrl));
+        sameSession(destUrl, "that address");
         const shouldWait = req.params?.wait !== false;
         const waitMs = Math.min(Math.max(100, Number(req.params?.timeoutMs ?? 8000) || 8000), 30_000);
-        const readyP = shouldWait ? waitTabReady(tabId, waitMs) : null;
-        await ext.tabs.update(tabId, { url: req.params.url });
+        const sameOrHashOnly = Boolean(tabUrl && normalizeNoHash(destUrl) === normalizeNoHash(tabUrl));
+        if (sameOrHashOnly) {
+          await ext.tabs.update(tabId, { url: destUrl });
+          const finalUrl = (await ext.tabs.get(tabId).catch(() => null))?.url || destUrl;
+          ws?.send(JSON.stringify({ id: req.id, ok: true, result: { url: finalUrl, tabId, ...(shouldWait ? { ready: true } : {}) } }));
+          return;
+        }
+        const readyP = shouldWait ? waitNavigationReady(tabId, destUrl, tabUrl, waitMs) : null;
+        await ext.tabs.update(tabId, { url: destUrl });
         const ready = readyP ? await readyP : undefined;
-        ws?.send(JSON.stringify({ id: req.id, ok: true, result: { url: req.params.url, tabId, ...(ready !== undefined ? { ready } : {}) } }));
+        const finalUrl = (await ext.tabs.get(tabId).catch(() => null))?.url || destUrl;
+        ws?.send(JSON.stringify({ id: req.id, ok: true, result: { url: finalUrl, tabId, ...(ready !== undefined ? { ready } : {}) } }));
         return;
       }
       gate(hostOf(tabUrl));
@@ -537,16 +934,64 @@ function connect() {
         const rawTimeout = Number(p.timeoutMs ?? 10_000);
         const timeoutMs = Math.min(Math.max(Number.isFinite(rawTimeout) ? rawTimeout : 10_000, 100), 30_000);
         const end = t0 + timeoutMs;
-        const hasDomCond = Boolean(
-          p.text || p.textGone || p.selector || p.selectorGone || (p.enabled != null && p.enabled !== "") || p.urlIncludes,
+        const hasOtherDomCond = Boolean(
+          p.text || p.textGone || p.selector || p.selectorGone || (p.enabled != null && p.enabled !== ""),
         );
+        const hasUrlCond = typeof p.urlIncludes === "string" && p.urlIncludes.length > 0;
         let curUrl = tabUrl;
-        if (hasDomCond) {
+        if (hasUrlCond && !hasOtherDomCond) {
+          // Watch tabs.onUpdated directly so SPA pushState/replaceState resolves immediately.
+          curUrl = await new Promise<string>((resolve, reject) => {
+            let done = false;
+            const want = String(p.urlIncludes);
+            const cleanup = () => {
+              done = true;
+              clearTimeout(timer);
+              ext.tabs.onUpdated.removeListener(onUpd);
+              ext.tabs.onRemoved.removeListener(onRem);
+            };
+            const checkUrl = (u: string | undefined) => {
+              if (done || !u) return;
+              curUrl = u;
+              if (u.includes(want)) {
+                try {
+                  gate(hostOf(u));
+                  sameSession(u, "this tab");
+                  cleanup();
+                  resolve(u);
+                } catch (e) {
+                  cleanup();
+                  reject(e);
+                }
+              }
+            };
+            const onUpd = (id: number, info: any, tab: any) => {
+              if (id !== tabId) return;
+              checkUrl(info.url ?? tab?.url);
+            };
+            const onRem = (id: number) => {
+              if (id !== tabId || done) return;
+              cleanup();
+              reject(new Error(`Tab ${tabId} was closed while waiting for urlIncludes "${want}".`));
+            };
+            const timer = setTimeout(() => {
+              if (done) return;
+              cleanup();
+              reject(new Error(`Timed out after ${timeoutMs}ms waiting for urlIncludes "${want}" on ${curUrl}`));
+            }, Math.max(0, end - Date.now()));
+            ext.tabs.onUpdated.addListener(onUpd);
+            ext.tabs.onRemoved.addListener(onRem);
+            ext.tabs.get(tabId).then((t) => checkUrl(t?.url), () => {});
+          });
+        } else if (hasOtherDomCond || hasUrlCond) {
           let matched = false;
           let lastConnErr: any = null;
+          let completeRetries = 0;
           while (Date.now() < end) {
             let tabInfo: any = null;
-            try { tabInfo = await ext.tabs.get(tabId); } catch {}
+            try { tabInfo = await ext.tabs.get(tabId); } catch {
+              throw new Error(`Tab ${tabId} was closed while waiting.`);
+            }
             if (tabInfo?.url) curUrl = tabInfo.url;
             if (!curUrl && tabInfo?.status === "loading") {
               await waitTabReady(tabId, Math.max(200, end - Date.now()));
@@ -555,10 +1000,27 @@ function connect() {
             gate(hostOf(curUrl));
             sameSession(curUrl, "this tab");
             try {
-              const resp: any = await ext.tabs.sendMessage(tabId, {
+              const msgP = ext.tabs.sendMessage(tabId, {
                 op: "waitFor",
                 params: { ...p, expectHost: hostOf(curUrl), timeoutMs: Math.max(100, end - Date.now()) },
               });
+              const resp: any = hasUrlCond
+                ? await new Promise((resolve, reject) => {
+                    let settled = false;
+                    const cleanup = () => { ext.tabs.onUpdated.removeListener(onUpd); };
+                    const ok = (v: any) => { if (settled) return; settled = true; cleanup(); resolve(v); };
+                    const err = (e: any) => { if (settled) return; settled = true; cleanup(); reject(e); };
+                    const onUpd = (id: number, info: any) => {
+                      if (id !== tabId || settled || !info.url || !info.url.includes(String(p.urlIncludes))) return;
+                      ext.tabs.sendMessage(tabId, {
+                        op: "waitFor",
+                        params: { ...p, expectHost: hostOf(info.url), timeoutMs: 150 },
+                      }).then((r: any) => { if (r?.ok) ok(r); }).catch(() => {});
+                    };
+                    ext.tabs.onUpdated.addListener(onUpd);
+                    msgP.then(ok, err);
+                  })
+                : await msgP;
               if (resp?.ok) {
                 if (typeof resp.result?.url === "string") curUrl = resp.result.url;
                 matched = true;
@@ -567,10 +1029,22 @@ function connect() {
               throw new Error(resp?.error ?? "waitFor failed");
             } catch (e: any) {
               const msg = String(e?.message ?? e);
-              if (/Receiving end does not exist|Could not establish connection|message channel closed|disconnected port/i.test(msg)) {
+              if (DISCONNECT_RE.test(msg)) {
                 lastConnErr = e;
                 if (Date.now() >= end) break;
-                await waitTabReady(tabId, Math.max(200, end - Date.now()));
+                let status: string | undefined;
+                try { status = (await ext.tabs.get(tabId)).status; } catch {
+                  throw new Error(`Tab ${tabId} was closed while waiting.`);
+                }
+                if (status === "complete") {
+                  completeRetries++;
+                  if (completeRetries === 1) continue;
+                  if (completeRetries >= 5) break;
+                  await new Promise((r) => setTimeout(r, Math.min(150, Math.max(20, end - Date.now()))));
+                } else {
+                  completeRetries = 0;
+                  await waitTabReady(tabId, Math.max(200, end - Date.now()));
+                }
                 continue;
               }
               throw e;
@@ -588,21 +1062,50 @@ function connect() {
         ws?.send(JSON.stringify({ id: req.id, ok: true, result: { matched: true, waitedMs: Date.now() - t0, url: curUrl, tabId } }));
         return;
       }
-      if (req.op === "pageFetch") { gate(hostOf(req.params?.url)); sameSession(req.params?.url, "that address"); }
+      if (req.op === "pageFetch") {
+        gate(requireHttpHost(req.params?.url));
+        sameSession(req.params?.url, "that address");
+      }
       // The page may have moved on since the check above; the content script
       // compares this with where it actually is before doing anything.
-      req.params = { ...(req.params ?? {}), expectHost: hostOf(tabUrl) };
+      const wantSettle = req.op === "click" && typeof req.params?.settleMs === "number" && req.params.settleMs > 0;
+      const settleMaxMs = wantSettle ? Math.min(Math.max(100, Number(req.params.settleMs)), 10_000) : 0;
+      req.params = {
+        ...(req.params ?? {}),
+        expectHost: hostOf(tabUrl),
+        ...(wantSettle ? { watchSettle: true, settleMs: settleMaxMs } : {}),
+      };
       let resp: any;
+      let settleTracker: SettleTracker | null = null;
       const relay = (params: any) => ext.tabs.sendMessage(tabId, { op: req.op, params });
-      const runRelay = () => req.op === "pageFetch" && req.params.followRedirects !== true
-        // Same hop-by-hop rule when the request is made by the page itself.
-        ? followSafely(String(req.params.url), (u) => { gate(hostOf(u)); sameSession(u, "that address"); },
-            async (u) => { const r: any = await relay({ ...req.params, url: u }); if (!r?.ok) throw new Error(r?.error ?? "request failed"); return r; })
-        : relay(req.params);
+      const runRelay = () => {
+        if (req.op === "pageFetch") {
+          const followRedirects = req.params.followRedirects === true;
+          const checkHop = followRedirects
+            ? (u: string) => { gate(requireHttpHost(u)); }
+            : (u: string) => { gate(requireHttpHost(u)); sameSession(u, "that address"); };
+          const method = String(req.params.method ?? "GET").toUpperCase();
+          return followSafely(
+            String(req.params.url),
+            { method, headers: req.params.headers ?? {}, body: req.params.body },
+            checkHop,
+            async (u, r) => {
+              const res: any = await relay({ ...req.params, url: u, method: r.method, headers: r.headers, body: r.body, followRedirects: false });
+              if (!res?.ok) throw new Error(res?.error ?? "request failed");
+              return res;
+            },
+            tabId,
+          );
+        }
+        return relay(req.params);
+      };
       try {
+        if (wantSettle) settleTracker = startSettleTracker(tabId, tabUrl, settleMaxMs);
         resp = await runRelay();
       } catch (e: any) {
-        if (/Receiving end does not exist|Could not establish connection/i.test(String(e?.message ?? e))) {
+        settleTracker?.cancel();
+        settleTracker = null;
+        if (DISCONNECT_RE.test(String(e?.message ?? e))) {
           let loading = false;
           try { loading = (await ext.tabs.get(tabId)).status === "loading"; } catch {}
           if (loading) {
@@ -612,8 +1115,11 @@ function connect() {
             sameSession(tabUrl, "this tab");
             req.params = { ...req.params, expectHost: hostOf(tabUrl) };
             try {
+              if (wantSettle) settleTracker = startSettleTracker(tabId, tabUrl, settleMaxMs);
               resp = await runRelay();
             } catch (e2: any) {
+              settleTracker?.cancel();
+              settleTracker = null;
               throw new Error(await unreachableTab(tabId, e2));
             }
           } else {
@@ -621,6 +1127,21 @@ function connect() {
           }
         } else {
           throw new Error(await unreachableTab(tabId, e));
+        }
+      }
+      if (wantSettle && settleTracker) {
+        if (resp?.ok && resp.result && typeof resp.result === "object") {
+          const clickUrl = typeof resp.result.url === "string" ? resp.result.url : tabUrl;
+          const settled = await settleTracker.awaitSettled(clickUrl);
+          resp.result.url = settled.url;
+          resp.result.settled = {
+            settledMs: settled.settledMs,
+            urlChanged: settled.urlChanged,
+            unloading: settled.unloading,
+            reacted: settled.reacted,
+          };
+        } else {
+          settleTracker.cancel();
         }
       }
       // Tell the hub which tab actually served this op, so it can auto-pin and
@@ -693,7 +1214,7 @@ async function status() {
     firefox: isFirefox,
     settings,
     armed: isArmed(settings),
-    site: host ? { host, allowed: siteAllowed(settings, host), blocked: settings.block.some((e) => host === e || host.endsWith(`.${e}`)) } : null,
+    site: host ? { host, allowed: siteAllowed(settings, host), blocked: settings.block.some((e) => covers(e, host)) } : null,
     jev: connected ? jev : null,
     refused: connected ? null : refused,
     setupDone: (await ext.storage.local.get("setupDone")).setupDone === true,
@@ -704,11 +1225,18 @@ const without = (list: string[], host: string) => list.filter((e) => e !== host)
 
 ext.runtime.onMessage.addListener((msg: any, sender: any, send: (r: unknown) => void) => {
   if (!msg || typeof msg.type !== "string") return false;
-  if (msg.type === "contentReady" && sender?.id === ext.runtime.id && typeof sender?.tab?.id === "number") {
-    markTabReady(sender.tab.id);
-    return false;
+  if (sender?.id === ext.runtime.id && typeof sender?.tab?.id === "number") {
+    if (msg.type === "contentReady") {
+      notifyTabEvent(sender.tab.id, { kind: "contentReady", url: typeof msg.url === "string" ? msg.url : sender.tab.url });
+      return false;
+    }
+    if (msg.type === "tabMutated") {
+      const waiters = mutationWaiters.get(sender.tab.id);
+      if (waiters) for (const fn of [...waiters]) fn();
+      return false;
+    }
   }
-  const fromOwnPage = sender?.id === ext.runtime.id && !sender?.tab || String(sender?.url ?? "").startsWith(ext.runtime.getURL(""));
+  const fromOwnPage = sender?.id === ext.runtime.id && (!sender?.tab || String(sender?.url ?? "").startsWith(ext.runtime.getURL("")));
   if (!fromOwnPage) return false;
   if ("host" in msg) { msg.host = hostOf(`https://${String(msg.host)}`); if (!msg.host) return false; }
   // Each change is computed after the stored settings have loaded: a background
