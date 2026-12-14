@@ -6,7 +6,7 @@
 // background.ts now reports, which is what auto-pin and drift detection key off.
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -400,14 +400,14 @@ describe("YOLO mode", () => {
     await ask("read", { ref: 1 });
     expect(seenOps.at(-1)!.params.tabId).toBe(99);
   });
-  test("turning it off brings the lock back, at the site the session is on", async () => {
+  test("turning it off brings the lock back, at the pre-YOLO locked site", async () => {
     ext.send(JSON.stringify({ type: "yolo", on: false }));
     await Bun.sleep(60);
-    canned.snapshot = on("https://a.example/one");
+    // YOLO never overwrote ctl.site, so the lock returns to a.example and refuses other sites.
+    canned.snapshot = on("https://mail.other.test/inbox");
     expect((await ask("snapshot", {})).ok).toBe(false);
-    // Leave the session where the next suite expects it.
-    ext.send(JSON.stringify({ type: "unlock" }));
-    await Bun.sleep(60);
+    // And the pre-YOLO site still works cleanly.
+    canned.snapshot = on("https://a.example/one");
     expect((await ask("snapshot", {})).ok).toBe(true);
     await ask("pin", { tabId: 42 });
   });
@@ -1605,5 +1605,377 @@ describe("Round 2 hardening & Phase 2", () => {
       expect(r.text).toContain("Same in all 2 browsers");
       expect(elapsed).toBeLessThan(280); // parallel ~150ms, serial would be >=300ms
     } finally { c.close(); b1.close(); b2.close(); await Bun.sleep(50); }
+  });
+});
+
+describe("Round 3 hardening & single-RT", () => {
+  const KEY_R3A = "bst-r301-aaaa-1111";
+  const KEY_R3B = "bst-r302-bbbb-2222";
+
+  async function openCtl() {
+    const c = new WebSocket(wsUrl());
+    const waits = new Map<string, (m: any) => void>();
+    let n = 0;
+    await waitOpen(c);
+    c.onmessage = (ev) => {
+      const m = JSON.parse(String(ev.data));
+      if (m.id && m.type !== "progress") { waits.get(m.id)?.(m); waits.delete(m.id); }
+    };
+    c.send(JSON.stringify({ type: "hello", role: "control", token: token() }));
+    await Bun.sleep(50);
+    const call = (op: string, params: Record<string, unknown> = {}, customId?: string) =>
+      new Promise<{ id: string; ok: boolean; text: string }>((res) => {
+        const id = customId ?? `r3-${++n}`;
+        waits.set(id, res);
+        c.send(JSON.stringify({ id, op, params }));
+      });
+    return { c, call };
+  }
+
+  test("end-to-end cancel sends {type:'cancel', id} to extension and unblocks queued call immediately", async () => {
+    const receivedCancels: string[] = [];
+    let waitForExtId: string | null = null;
+    let waitForReqIdParam: string | null = null;
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type === "cancel") { receivedCancels.push(req.id); return; }
+      if (req.type) return;
+      if (req.op === "waitFor") {
+        waitForExtId = req.id;
+        waitForReqIdParam = req.params._reqId;
+        // Intentionally hang until cancelled (never reply)
+        return;
+      }
+      b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/", tabId: 1, text: "unblocked!" } }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R3A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      expect((await call("pair", { key: KEY_R3A })).ok).toBe(true);
+      const t0 = performance.now();
+      const slowP = call("wait_for", { text: "never appears", timeoutMs: 25_000 }, "cancel-me-1");
+      const queuedP = call("read", { ref: 1 }, "after-cancel-2");
+      await Bun.sleep(60);
+      expect(waitForExtId).not.toBe(null);
+      expect(waitForReqIdParam).toBe(waitForExtId);
+      c.send(JSON.stringify({ type: "cancel", id: "cancel-me-1" }));
+      const [slowRes, nextRes] = await Promise.all([slowP, queuedP]);
+      const elapsed = performance.now() - t0;
+      expect(slowRes.ok).toBe(false);
+      expect(slowRes.text).toMatch(/cancel/i);
+      expect(nextRes.ok).toBe(true);
+      expect(nextRes.text).toBe("unblocked!");
+      expect(elapsed).toBeLessThan(1000);
+      await Bun.sleep(30);
+      expect(receivedCancels).toContain(waitForExtId!);
+    } finally { c.close(); b.close(); await Bun.sleep(40); }
+  });
+
+  test("fetchBatch saveDir rejects symlinked target file after extension append and rejects fromPage", async () => {
+    const dlRoot = mkdtempSync(join(tmpdir(), "browsteer-r3-dl-"));
+    const dlDir = join(dlRoot, "dl");
+    const outsideDir = join(dlRoot, "outside");
+    const batchDir = join(dlDir, "sub");
+    mkdirSync(batchDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    const outsideFile = join(outsideDir, "secret.json");
+    writeFileSync(outsideFile, "ORIGINAL_SECRET");
+    // Slug for https://a.example/item is 001-item, then extFromContentType("application/json") appends ".json"
+    let linked = true;
+    try { symlinkSync(outsideFile, join(batchDir, "001-item.json")); } catch { linked = false; }
+
+    const cfgPath = join(DB_DIR, "config.json");
+    const prevCfg = readFileSync(cfgPath, "utf8");
+    writeFileSync(cfgPath, JSON.stringify({ ...JSON.parse(prevCfg), downloadDir: dlDir }));
+
+    const seen: any[] = [];
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      seen.push(req);
+      if (req.op === "fetchBatch") {
+        b.send(JSON.stringify({
+          id: req.id, ok: true,
+          result: {
+            results: req.params.items.map((it: any) => ({
+              ok: true, status: 200, contentType: "application/json", finalUrl: it.url,
+              bodyBase64: btoa('{"pwned":true}'),
+            })),
+          },
+        }));
+        return;
+      }
+      b.send(JSON.stringify({ id: req.id, ok: true, result: snapResult("https://a.example/", 1) }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R3A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R3A });
+      await call("snapshot", {});
+
+      // fromPage: true in batch urls mode is rejected cleanly
+      const fp = await call("fetch", { urls: ["https://a.example/item"], fromPage: true });
+      expect(fp.ok).toBe(false);
+      expect(fp.text).toContain("fromPage is not supported in batch urls mode");
+
+      // skipBinary and maxBytes passed on inline batch items
+      seen.length = 0;
+      const inline = await call("fetch", { urls: ["https://a.example/item"], maxBytes: 4096 });
+      expect(inline.ok).toBe(true);
+      const batchReq = seen.find((o) => o.op === "fetchBatch");
+      expect(batchReq.params.items[0].skipBinary).toBe(true);
+      expect(batchReq.params.items[0].maxBytes).toBe(4096);
+
+      // Symlinked target after extension append is refused and outsideFile is untouched
+      if (linked) {
+        const res = await call("fetch", { urls: ["https://a.example/item"], saveDir: "sub" });
+        expect(res.ok).toBe(false);
+        expect(res.text).toContain("must be inside");
+        expect(readFileSync(outsideFile, "utf8")).toBe("ORIGINAL_SECRET");
+      }
+    } finally {
+      c.close();
+      b.close();
+      writeFileSync(cfgPath, prevCfg);
+      rmSync(dlRoot, { recursive: true, force: true });
+      await Bun.sleep(40);
+    }
+  });
+
+  test("mixed YOLO + non-YOLO session: calling YOLO browser does not overwrite locked site", async () => {
+    const bSafe = asExtension();
+    const bYolo = asExtension();
+    await Promise.all([waitOpen(bSafe), waitOpen(bYolo)]);
+    let safeUrl = "https://bank.example/account";
+    bSafe.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      bSafe.send(JSON.stringify({ id: req.id, ok: true, result: snapResult(safeUrl, 10) }));
+    };
+    bYolo.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      bYolo.send(JSON.stringify({ id: req.id, ok: true, result: snapResult("https://other.test/page", 20) }));
+    };
+    bSafe.send(JSON.stringify({ type: "register", key: KEY_R3A, browser: "firefox", yolo: false }));
+    bYolo.send(JSON.stringify({ type: "register", key: KEY_R3B, browser: "chrome", yolo: true }));
+    await Bun.sleep(60);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R3A });
+      await call("pair", { key: KEY_R3B });
+      // Establish site lock on non-YOLO browser (bank.example)
+      expect((await call("snapshot", { browser: "firefox" })).ok).toBe(true);
+      // Use YOLO browser on other.test — must succeed AND not overwrite ctl.site
+      expect((await call("snapshot", { browser: "chrome" })).ok).toBe(true);
+      // Now non-YOLO browser tries to read other.test — MUST still be locked to bank.example!
+      safeUrl = "https://other.test/evil";
+      const leaked = await call("snapshot", { browser: "firefox" });
+      expect(leaked.ok).toBe(false);
+      expect(leaked.text).toContain("locked to bank.example");
+    } finally { c.close(); bSafe.close(); bYolo.close(); await Bun.sleep(50); }
+  });
+
+  test("parallel browser_compare on two non-YOLO browsers enforces one consistent site lock", async () => {
+    const b1 = asExtension();
+    const b2 = asExtension();
+    await Promise.all([waitOpen(b1), waitOpen(b2)]);
+    b1.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      setTimeout(() => {
+        b1.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://site-a.example/form", title: "A", tabId: 1, count: 1, problems: 0, text: '[1] textbox "Q" =""' } }));
+      }, 20);
+    };
+    b2.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      setTimeout(() => {
+        b2.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://site-b.example/secret", title: "B", tabId: 2, count: 1, problems: 0, text: '[1] textbox "Secret" ="TOPSECRET"' } }));
+      }, 60);
+    };
+    b1.send(JSON.stringify({ type: "register", key: KEY_R3A, browser: "firefox", yolo: false }));
+    b2.send(JSON.stringify({ type: "register", key: KEY_R3B, browser: "chrome", yolo: false }));
+    await Bun.sleep(60);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R3A });
+      await call("pair", { key: KEY_R3B });
+      // ctl.site is null before compare; b1 locks site-a.example, b2 on site-b.example must be refused!
+      const cmp = await call("compare", {});
+      expect(cmp.ok).toBe(false);
+      expect(cmp.text).toContain("locked to site-a.example");
+      expect(cmp.text).not.toContain("TOPSECRET");
+      // And ctl.site is now propagated to site-a.example for subsequent ops
+      const follow = await call("snapshot", { browser: "chrome" });
+      expect(follow.ok).toBe(false);
+      expect(follow.text).toContain("locked to site-a.example");
+    } finally { c.close(); b1.close(); b2.close(); await Bun.sleep(50); }
+  });
+
+  test("snapshot:'diff' matches interactiveOnly, passes expectEpoch, and uses single-RT r.snapshot", async () => {
+    const seen: { op: string; params: any }[] = [];
+    const b = asExtension();
+    await waitOpen(b);
+    const baseTree = 'main\n  [1] button "Add"\n  [2] button "Help"\n  [4] link "Home"\n  [5] link "Catalog"\n  [6] link "About"\n  [7] link "Contact"';
+    const nextTree = `${baseTree}\n  [3] button "Checkout"`;
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      seen.push({ op: req.op, params: req.params });
+      if (req.op === "snapshot") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { ...snapResult("https://shop.example/", 5), tree: baseTree, epoch: "ep-101" } }));
+        return;
+      }
+      if (req.op === "click") {
+        // Single-round-trip: extension returns embedded snapshot!
+        b.send(JSON.stringify({
+          id: req.id, ok: true,
+          result: {
+            url: "https://shop.example/", tabId: 5,
+            settled: { settledMs: 25, urlChanged: false, unloading: false, reacted: true },
+            snapshot: { url: "https://shop.example/", tabId: 5, count: 7, tree: nextTree, epoch: "ep-102" },
+          },
+        }));
+        return;
+      }
+      if (req.op === "select") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://shop.example/", tabId: 5, selected: "Express" } }));
+        return;
+      }
+      if (req.op === "press") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://shop.example/", tabId: 5 } }));
+        return;
+      }
+      b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://shop.example/", tabId: 5 } }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R3A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R3A });
+      // Initial interactiveOnly: true snapshot sets lastSnap mode and epoch
+      expect((await call("snapshot", { interactiveOnly: true })).ok).toBe(true);
+      seen.length = 0;
+      const r = await call("click", { ref: 1, snapshot: "diff" });
+      expect(r.ok).toBe(true);
+      // Single round-trip: ONLY 1 extension call ("click"), ZERO trailing "snapshot" call!
+      expect(seen.map((o) => o.op)).toEqual(["click"]);
+      expect(seen[0].params.expectEpoch).toBe("ep-101");
+      expect(seen[0].params.snapshotOpts.interactiveOnly).toBe(true);
+      expect(r.text).toContain('+ [3] button "Checkout"');
+
+      // Next ref op carries the updated epoch "ep-102" AND press/select forward settleMs
+      seen.length = 0;
+      await call("select", { ref: 2, value: "Express", settleMs: 400 });
+      await call("press", { key: "Enter", ref: 3, settleMs: 250 });
+      expect(seen[0].params.expectEpoch).toBe("ep-102");
+      expect(seen[0].params.settleMs).toBe(400);
+      expect(seen[1].params.expectEpoch).toBe("ep-102");
+      expect(seen[1].params.settleMs).toBe(250);
+    } finally { c.close(); b.close(); await Bun.sleep(40); }
+  });
+
+  test("navigate records redirected r.url as lastUrl and warns when ready:false", async () => {
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      if (req.op === "navigate") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/final-dest", tabId: 9, ready: false } }));
+        return;
+      }
+      if (req.op === "snapshot") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: snapResult("https://a.example/final-dest", 9) }));
+        return;
+      }
+      b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/final-dest", tabId: 9 } }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R3A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R3A });
+      const nav = await call("navigate", { url: "https://a.example/start" });
+      expect(nav.ok).toBe(true);
+      expect(nav.text).toContain("Navigated to https://a.example/final-dest.");
+      expect(nav.text).toContain("⚠ page still loading");
+      // Snapshot on final-dest should NOT warn about URL changing from /start -> /final-dest
+      const sn = await call("snapshot", {});
+      expect(sn.ok).toBe(true);
+      expect(sn.text).not.toContain("tab URL changed");
+    } finally { c.close(); b.close(); await Bun.sleep(40); }
+  });
+
+  test("browser_do finalSnapshot:'none' skips trailing snapshot call", async () => {
+    const seen: string[] = [];
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      seen.push(req.op);
+      if (req.op === "batch") {
+        b.send(JSON.stringify({
+          id: req.id, ok: true,
+          result: { url: "https://a.example/f", tabId: 3, results: req.params.steps.map((s: any) => ({ ok: true, op: s.op, summary: "ok" })) },
+        }));
+        return;
+      }
+      b.send(JSON.stringify({ id: req.id, ok: true, result: snapResult("https://a.example/f", 3) }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R3A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R3A });
+      seen.length = 0;
+      const r = await call("do", { steps: [{ fillForm: { "1": "hello" } }], finalSnapshot: "none" });
+      expect(r.ok).toBe(true);
+      expect(seen).toEqual(["batch"]);
+      expect(r.text).not.toContain("Final page");
+    } finally { c.close(); b.close(); await Bun.sleep(40); }
+  });
+
+  test("duplicate-key WS registration does not hijack an active live browser socket", async () => {
+    const b1 = asExtension();
+    await waitOpen(b1);
+    b1.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      b1.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/", tabId: 1, text: "FROM_ORIGINAL" } }));
+    };
+    b1.send(JSON.stringify({ type: "register", key: KEY_R3A, browser: "firefox", yolo: false }));
+    await Bun.sleep(60);
+
+    // Second socket attempts to register the same key while b1 is open
+    const bDup = asExtension();
+    await waitOpen(bDup);
+    let dupMsg: any = null;
+    const closed = new Promise<number>((res) => {
+      bDup.onmessage = (ev) => { dupMsg = JSON.parse(String(ev.data)); };
+      bDup.onclose = (ev) => { res(ev.code); };
+    });
+    bDup.send(JSON.stringify({ type: "register", key: KEY_R3A, browser: "firefox", yolo: false }));
+    const closeCode = await closed;
+    expect(dupMsg?.type).toBe("denied");
+    expect(dupMsg?.reason).toContain("Key already connected");
+    expect(closeCode).toBe(4009);
+
+    // Original socket b1 still owns KEY_R3A and serves ops
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R3A });
+      const r = await call("read", { ref: 1 });
+      expect(r.ok).toBe(true);
+      expect(r.text).toBe("FROM_ORIGINAL");
+    } finally { c.close(); b1.close(); try { bDup.close(); } catch {} await Bun.sleep(40); }
   });
 });

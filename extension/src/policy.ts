@@ -96,11 +96,26 @@ export function isWrite(op: string, params: any): boolean {
 /** Opening, closing and switching tabs: only in YOLO mode. */
 export const TAB_OPS = new Set(["openTab", "closeTab", "focusTab"]);
 
+// ── Disconnect retry classification ──────────────────────────────────────────
+/** Content-script ops that are safe to retry once if the tab reloads mid-call. */
+export const IDEMPOTENT_CONTENT_OPS = new Set([
+  "snapshot", "links", "form", "scan", "read", "html", "options", "href",
+  "pulse", "waitFor", "armSettle", "disarmSettle",
+]);
+/** Content-script ops that may trigger navigation; settle instead of replaying on disconnect. */
+export const NAV_TRIGGER_CONTENT_OPS = new Set(["click", "press", "select"]);
+
+export function disconnectDisposition(op: string): "retry" | "settle_nav" | "fail" {
+  if (IDEMPOTENT_CONTENT_OPS.has(op)) return "retry";
+  if (NAV_TRIGGER_CONTENT_OPS.has(op)) return "settle_nav";
+  return "fail";
+}
+
 // ── YOLO ─────────────────────────────────────────────────────────────────────
 const WEB_HOST_OPS = new Set([
   "navigate", "fetch", "pageFetch", "snapshot", "click", "fill", "type", "select",
   "press", "upload", "batch", "waitFor", "read", "html", "links", "form", "scan",
-  "options", "href", "pick", "dialogs",
+  "options", "href", "pick", "dialogs", "closeTab", "focusTab",
 ]);
 /**
  * The few things YOLO mode still refuses. Everything else is allowed: any site,

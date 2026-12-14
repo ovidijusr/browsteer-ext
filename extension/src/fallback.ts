@@ -21,7 +21,7 @@
 // and these are reached for when an action visibly failed.
 import { createDialogs, relay, type DialogPolicy, type PolicyState } from "./dialogs";
 import {
-  accessibleName, pointerName, hasPointer, refreshPointerRules, roleOf, setRefs, clean,
+  accessibleName, pointerName, hasPointer, refreshPointerRules, roleOf, assignRef, docEpoch, clean,
   REAL_CONTROL_SEL,
 } from "./snapshot";
 
@@ -89,7 +89,7 @@ function describe(el: Element): string {
   return `${tag}${cls ? "." + cls : ""}${name ? ` "${name}"` : ""}`;
 }
 
-export interface ScanResult { url: string; count: number; tree: string; area: string; truncated: boolean }
+export interface ScanResult { url: string; count: number; epoch: string; tree: string; area: string; truncated: boolean }
 
 export function scan(doc: Document, opts: { root?: Element; step?: number; limit?: number } = {}): ScanResult {
   const win = doc.defaultView!;
@@ -130,11 +130,12 @@ export function scan(doc: Document, opts: { root?: Element; step?: number; limit
   }
   rows.sort((a, b) => (Math.abs(a.top - b.top) < 4 ? a.left - b.left : a.top - b.top));
   const kept = rows.slice(0, limit);
-  setRefs(kept.map((k) => k.el));
+  const tree = kept.map((k) => `[${assignRef(k.el)}] ${k.line}`).join("\n");
   return {
     url: win.location.href,
     count: kept.length,
-    tree: kept.map((k, i) => `[${i + 1}] ${k.line}`).join("\n"),
+    epoch: docEpoch(doc),
+    tree,
     area: `${Math.round(R - L)}x${Math.round(B - T)} at ${Math.round(L)},${Math.round(T)} of a ${vw}x${vh} viewport`,
     truncated: rows.length > kept.length,
   };

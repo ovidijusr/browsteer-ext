@@ -79,9 +79,34 @@ function benchDomSnapshot() {
   times.sort((a, b) => a - b);
   const medianMs = Number(times[Math.floor(times.length / 2)].toFixed(2));
 
+  // Instrumented interactive-only pass
+  for (const k of Object.keys(counts) as (keyof typeof counts)[]) counts[k] = 0;
+  const sampleInt = snapshot(doc, { interactiveOnly: true });
+  const interactiveCounts = { ...counts };
+  const intTimes: number[] = [];
+  for (let i = 0; i < 10; i++) {
+    const t0 = performance.now();
+    snapshot(doc, { interactiveOnly: true });
+    intTimes.push(performance.now() - t0);
+  }
+  intTimes.sort((a, b) => a - b);
+  const interactiveMedianMs = Number(intTimes[Math.floor(intTimes.length / 2)].toFixed(2));
+
   g.window = prevWin; g.document = prevDoc; g.Element = prevEl; g.HTMLElement = prevHtml; g.Node = prevNode; g.getComputedStyle = prevGCS;
   win.close();
-  return { totalElements, refs: sample.count, treeBytes: Buffer.byteLength(sample.tree), medianMs, domApiCalls: instrumentedCounts };
+  return {
+    totalElements,
+    refs: sample.count,
+    treeBytes: Buffer.byteLength(sample.tree),
+    medianMs,
+    domApiCalls: instrumentedCounts,
+    interactiveOnly: {
+      refs: sampleInt.count,
+      treeBytes: Buffer.byteLength(sampleInt.tree),
+      medianMs: interactiveMedianMs,
+      domApiCalls: interactiveCounts,
+    },
+  };
 }
 
 async function benchMcpToolsList() {
@@ -154,7 +179,8 @@ async function benchHubOps() {
         ext!.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://shop.example/form", tabId: 1, count: 4, tree: '[1] textbox "Name"', applied: null, dropped: { subtrees: 0, textLines: 0 }, chrome: 0, collapsed: 0, deduped: 0 } }));
         return;
       }
-      ext!.send(JSON.stringify({ id: req.id, ok: true, result: { url: req.params?.url ?? "https://shop.example/form", tabId: 1, ready: true, selected: "A", text: "OK" } }));
+      const snapPayload = { url: req.params?.url ?? "https://shop.example/form", tabId: 1, count: 4, epoch: "bench1", tree: '[1] textbox "Name"', applied: null, dropped: { subtrees: 0, textLines: 0 }, chrome: 0, collapsed: 0, deduped: 0 };
+      ext!.send(JSON.stringify({ id: req.id, ok: true, result: { url: req.params?.url ?? "https://shop.example/form", tabId: 1, ready: true, selected: "A", text: "OK", ...(req.params?.snapshotOpts ? { snapshot: snapPayload } : {}) } }));
     };
     ext.send(JSON.stringify({ type: "register", key, browser: "firefox", yolo: true }));
     await Bun.sleep(60);

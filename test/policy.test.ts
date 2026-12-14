@@ -1,6 +1,6 @@
 // The extension's access rules:  bun test test/policy.test.ts
 import { describe, expect, test } from "bun:test";
-import { ARM_MINUTES, DEFAULT_SETTINGS, FOREVER, KEY_RE, alwaysOnPatch, armUntil, covers, genKey, hostOf, isArmed, isWrite, refusal, siteAllowed, type Settings } from "../extension/src/policy";
+import { ARM_MINUTES, DEFAULT_SETTINGS, FOREVER, IDEMPOTENT_CONTENT_OPS, KEY_RE, alwaysOnPatch, armUntil, covers, disconnectDisposition, genKey, hostOf, isArmed, isWrite, refusal, siteAllowed, type Settings } from "../extension/src/policy";
 import { needsGuard } from "../extension/src/risk";
 
 const NOW = 1_800_000_000_000;
@@ -149,16 +149,43 @@ describe("YOLO mode", () => {
     expect(refusal(s, "openTab", { url: "https://bank.example./" }, null)).toMatch(/blocked list/);
   });
   test("non-http(s) URL schemes are refused even in YOLO mode", () => {
-    for (const url of ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,<h1>hi</h1>", "chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html"]) {
+    for (const url of ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,<h1>hi</h1>", "chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html", "chrome://settings", "about:blank"]) {
       expect(refusal(yolo, "navigate", { url }, hostOf(url))).toMatch(/not a web page/i);
       expect(refusal(yolo, "fetch", { url }, hostOf(url))).toMatch(/not a web page/i);
-      expect(refusal(yolo, "openTab", { url }, hostOf(url))).toMatch(/not a web page/i);
-      expect(refusal(yolo, "openTab", { url }, null)).toMatch(/not a web page/i);
+      expect(refusal(yolo, "closeTab", { tabId: 1 }, hostOf(url))).toMatch(/not a web page/i);
+      expect(refusal(yolo, "focusTab", { tabId: 1 }, hostOf(url))).toMatch(/not a web page/i);
+      if (url !== "about:blank") {
+        expect(refusal(yolo, "openTab", { url }, hostOf(url))).toMatch(/not a web page/i);
+        expect(refusal(yolo, "openTab", { url }, null)).toMatch(/not a web page/i);
+      }
     }
+    expect(refusal(yolo, "closeTab", { tabId: 1 }, "example.com")).toBeNull();
+    expect(refusal(yolo, "focusTab", { tabId: 1 }, "example.com")).toBeNull();
     expect(refusal(yolo, "tabs", {}, null)).toBeNull();
     expect(refusal(yolo, "requests", {}, null)).toBeNull();
     expect(refusal(yolo, "fetchBatch", { items: [] }, null)).toBeNull();
     expect(refusal(yolo, "openTab", { url: "about:blank" }, null)).toBeNull();
     expect(refusal(yolo, "openTab", {}, null)).toBeNull();
+  });
+});
+
+describe("disconnect replay safety", () => {
+  test("only read-only idempotent content ops may be retried on disconnect", () => {
+    for (const op of ["snapshot", "links", "form", "scan", "read", "html", "options", "href", "pulse", "waitFor", "armSettle", "disarmSettle"]) {
+      expect(IDEMPOTENT_CONTENT_OPS.has(op)).toBe(true);
+      expect(disconnectDisposition(op)).toBe("retry");
+    }
+  });
+  test("navigation-triggering actions settle instead of replaying", () => {
+    for (const op of ["click", "press", "select"]) {
+      expect(IDEMPOTENT_CONTENT_OPS.has(op)).toBe(false);
+      expect(disconnectDisposition(op)).toBe("settle_nav");
+    }
+  });
+  test("non-idempotent write ops are never replayed on disconnect", () => {
+    for (const op of ["fill", "fillForm", "batch", "upload", "pageFetch", "pick", "type", "dialogs"]) {
+      expect(IDEMPOTENT_CONTENT_OPS.has(op)).toBe(false);
+      expect(disconnectDisposition(op)).toBe("fail");
+    }
   });
 });

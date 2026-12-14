@@ -5,14 +5,16 @@
 // list: two labels, three under common country second levels, and one extra
 // label under shared hosting domains where each subdomain is a different owner.
 const COUNTRY_SECOND_LEVEL = /\.(?:(?:co|com|org|net|gov|ac|edu)\.[a-z]{2}|(?:or|ne|go|gr|ed)\.jp|me\.uk|(?:or|go|ne)\.kr|id\.au)$/;
+const REGIONAL_S3_RE = /(?:^|\.)s3(?:[.-][a-z0-9-]+)+\.amazonaws\.com$/;
 const SHARED_HOSTS = [
-  "s3.amazonaws.com", "storage.googleapis.com",
+  "s3.amazonaws.com", "storage.googleapis.com", "blob.core.windows.net",
   "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app", "web.app",
   "firebaseapp.com", "herokuapp.com", "azurewebsites.net", "cloudfront.net", "amazonaws.com",
   "appspot.com", "blogspot.com", "onrender.com", "fly.dev", "railway.app", "r2.dev", "hf.space",
   "repl.co", "glitch.me", "ngrok.io", "ngrok-free.app", "translate.goog", "googleusercontent.com",
   "sharepoint.com", "atlassian.net", "zendesk.com", "myshopify.com", "wordpress.com", "notion.site",
   "webflow.io", "surge.sh",
+  "substack.com", "tumblr.com", "wixsite.com", "ondigitalocean.app", "supabase.co",
 ].sort((a, b) => b.length - a.length);
 
 /** The site an address belongs to, or null when it is not a web page. */
@@ -26,6 +28,7 @@ export function siteOf(url: string | null | undefined): string | null {
     if (!host) return null;
   } catch { return null; }
   if (/^[\d.]+$/.test(host) || host.includes(":") || !host.includes(".")) return host; // IP or single label
+  if (REGIONAL_S3_RE.test(host)) return host;
   const parts = host.split(".");
   const shared = SHARED_HOSTS.find((s) => host.endsWith(`.${s}`));
   if (shared) return parts.slice(-(shared.split(".").length + 1)).join(".");

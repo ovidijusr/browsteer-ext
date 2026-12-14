@@ -56,28 +56,295 @@ export function memoMatch(memo: { role: string; name: string }, cands: Candidate
   return distinct.size === 1 ? hits[0] : null;
 }
 
-// ── Lexical fast path: the target names the element outright ────────────────
-// "the Playlists section tab" → button "Playlists42"; 7 of the 12 distinct
-// targets in the first day's log were of this shape. Zero latency, zero tokens.
-// Conservative on purpose: whole-word containment of the candidate's normalized
-// name (≥ LEX_MIN_CHARS) inside the normalized target, exactly ONE distinct
-// element may match, and the target may not describe a relation ("next to",
-// "below", "not") — those need the model. Anything else falls through to Jev.
+// ── Lexical fast path: local matching when target names/describes a control ──
+// Zero latency, zero tokens, zero dependencies. Handles exact names, diacritic
+// folding (e.g. Lithuanian ąčęėįšųūž ↔ ASCII), role synonyms, token overlap,
+// prefix/substring/edit-distance-1 typo tolerance, and *state hints while
+// staying conservative on relational targets and ambiguous ties.
 export const LEX_MIN_CHARS = 4;
-const RELATIONAL_RE = /\b(next to|near|beside|below|above|under|after|before|inside|within|except|not|other than|instead|second|third|last|first|nearest|closest|šalia|po|virš|ne|kitas|antras)\b/i;
-const escapeRe = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const RELATIONAL_RE = /\b(next to|near|beside|below|above|under|after|before|inside|within|except|not|other than|instead|second|third|last|first|nearest|closest|šalia|salia|po|virš|virs|ne|kitas|antras)\b/iu;
+
+const STOP_WORDS = new Set([
+  "the", "a", "an", "to", "for", "of", "in", "on", "at", "by", "my", "this", "that",
+  "it", "its", "is", "are", "me", "i", "you", "your", "with", "from", "into", "about",
+  "open", "click", "press", "tap", "hit", "push", "go", "show", "find", "use", "pick",
+  "choose", "enter", "type", "fill", "section", "area", "bar", "icon", "control",
+  "element", "widget", "thing", "stuff", "one", "where", "what", "which",
+  "paspausti", "spausti", "atidaryti", "irasyk", "irasyti", "rasti",
+]);
+
+const ROLE_SYNONYMS: Record<string, readonly string[]> = {
+  button: ["button", "btn", "submit", "mygtukas"],
+  textbox: ["textbox", "input", "field", "box", "textarea", "search", "searchbox", "laukas", "paieska"],
+  searchbox: ["searchbox", "search", "textbox", "input", "field", "box", "paieska"],
+  combobox: ["combobox", "dropdown", "select", "picker", "sarasas"],
+  listbox: ["listbox", "dropdown", "select", "list", "sarasas"],
+  link: ["link", "anchor", "url", "href", "nuoroda"],
+  checkbox: ["checkbox", "check", "toggle", "switch", "tick", "varnele"],
+  switch: ["switch", "toggle", "checkbox"],
+  radio: ["radio", "option", "choice"],
+  tab: ["tab", "skirtukas"],
+  option: ["option", "choice", "item"],
+  menuitem: ["menuitem", "menu"],
+  spinbutton: ["spinbutton", "number", "input", "field"],
+  slider: ["slider", "range"],
+};
+
+// Pure structural role words: excluded from content tokens so "search box"
+// treats "box" as a role hint for textbox/searchbox and "search" as content.
+const PURE_ROLE_WORDS = new Set([
+  "button", "btn", "textbox", "input", "field", "box", "textarea", "searchbox",
+  "combobox", "dropdown", "picker", "listbox", "link", "anchor", "url", "href",
+  "checkbox", "toggle", "switch", "radio", "tab", "menuitem", "spinbutton", "slider",
+  "mygtukas", "laukas", "nuoroda", "varnele", "skirtukas", "sarasas",
+]);
+
+const WORD_TO_ROLES = new Map<string, Set<string>>();
+for (const [role, words] of Object.entries(ROLE_SYNONYMS)) {
+  for (const w of words) {
+    let s = WORD_TO_ROLES.get(w);
+    if (!s) { s = new Set(); WORD_TO_ROLES.set(w, s); }
+    s.add(role);
+  }
+}
+
+const STATE_HINTS: Readonly<Record<string, { state: string; want: boolean }>> = {
+  checked: { state: "checked", want: true },
+  ticked: { state: "checked", want: true },
+  unchecked: { state: "checked", want: false },
+  unticked: { state: "checked", want: false },
+  disabled: { state: "disabled", want: true },
+  inactive: { state: "disabled", want: true },
+  enabled: { state: "disabled", want: false },
+  active: { state: "disabled", want: false },
+  expanded: { state: "expanded", want: true },
+  collapsed: { state: "expanded", want: false },
+  selected: { state: "selected", want: true },
+  focused: { state: "focused", want: true },
+  required: { state: "required", want: true },
+  readonly: { state: "readonly", want: true },
+  invalid: { state: "invalid", want: true },
+};
+
+const TOKEN_SPLIT_RE = /[^\p{L}\p{N}]+/u;
+const HAS_LETTER_RE = /\p{L}/u;
+
+export function foldText(s: string): string {
+  return s
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[łŁ]/g, "l")
+    .replace(/[đĐ]/g, "d")
+    .replace(/[øØ]/g, "o")
+    .replace(/ß/g, "ss")
+    .toLowerCase();
+}
+
+function tokenizeFolded(folded: string): string[] {
+  return folded.split(TOKEN_SPLIT_RE).filter(Boolean);
+}
+
+function isWordChar(s: string, i: number): boolean {
+  if (i < 0 || i >= s.length) return false;
+  const c = s.charCodeAt(i);
+  if ((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) return true;
+  if (c < 128) return false;
+  return /[\p{L}\p{N}]/u.test(s[i]);
+}
+
+function containsWholePhrase(haystack: string, needle: string): boolean {
+  if (!needle) return false;
+  let pos = 0;
+  while ((pos = haystack.indexOf(needle, pos)) !== -1) {
+    if (!isWordChar(haystack, pos - 1) && !isWordChar(haystack, pos + needle.length)) return true;
+    pos += 1;
+  }
+  return false;
+}
+
+/** True iff Damerau-Levenshtein edit distance between two ≥4-char words is exactly 1. */
+function isEditDist1(a: string, b: string): boolean {
+  const la = a.length, lb = b.length;
+  if (la < 4 || lb < 4) return false;
+  const diff = la - lb;
+  if (diff < -1 || diff > 1) return false;
+  if (diff === 0) {
+    let i = 0;
+    while (i < la && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+    if (i === la) return false; // identical
+    // Adjacent transposition (e.g. "serach" ↔ "search")
+    if (i + 1 < la && a.charCodeAt(i) === b.charCodeAt(i + 1) && a.charCodeAt(i + 1) === b.charCodeAt(i)) {
+      for (let j = i + 2; j < la; j++) if (a.charCodeAt(j) !== b.charCodeAt(j)) return false;
+      return true;
+    }
+    // Single substitution
+    for (let j = i + 1; j < la; j++) if (a.charCodeAt(j) !== b.charCodeAt(j)) return false;
+    return true;
+  }
+  // Single insertion / deletion (e.g. "submt" ↔ "submit")
+  const shorter = diff < 0 ? a : b;
+  const longer = diff < 0 ? b : a;
+  const ls = shorter.length;
+  let i = 0;
+  while (i < ls && shorter.charCodeAt(i) === longer.charCodeAt(i)) i++;
+  for (let j = i; j < ls; j++) if (shorter.charCodeAt(j) !== longer.charCodeAt(j + 1)) return false;
+  return true;
+}
+
+function tokenSimilarity(qt: string, ct: string): number {
+  if (qt === ct) return 1.0;
+  if (qt.length >= 3 && ct.startsWith(qt)) return 0.78 + 0.12 * (qt.length / ct.length);
+  if (ct.length >= 4 && qt.startsWith(ct)) return 0.75 + 0.10 * (ct.length / qt.length);
+  if (isEditDist1(qt, ct)) return 0.76;
+  if (qt.length >= 4 && ct.includes(qt)) return 0.62 * (qt.length / ct.length);
+  return 0;
+}
+
+const LEX_MIN_SCORE = 0.65;
+const LEX_MIN_MARGIN = 0.12;
+
 export function lexicalMatch(target: string, cands: Candidate[]): Candidate | null {
-  const t = target.toLowerCase().replace(/\s+/g, " ");
-  if (RELATIONAL_RE.test(t)) return null;
-  const hits = new Map<string, Candidate>();
+  if (!target || !cands.length) return null;
+  const foldedTarget = foldText(target).replace(/\s+/g, " ").trim();
+  if (!foldedTarget) return null;
+  if (RELATIONAL_RE.test(target) || RELATIONAL_RE.test(foldedTarget)) return null;
+
+  const allTokens = tokenizeFolded(foldedTarget);
+  if (!allTokens.length) return null;
+
+  const explicitRoles = new Set<string>();
+  const weakRoles = new Set<string>();
+  const stateConstraints: Array<{ state: string; want: boolean }> = [];
+  let hasPureRoleWord = false;
+  let mentionsDisabled = false;
+  const contentTokens: string[] = [];
+
+  for (const tok of allTokens) {
+    const roles = WORD_TO_ROLES.get(tok);
+    if (PURE_ROLE_WORDS.has(tok)) {
+      hasPureRoleWord = true;
+      if (roles) for (const r of roles) explicitRoles.add(r);
+      continue;
+    }
+    if (roles) for (const r of roles) weakRoles.add(r);
+    const sh = STATE_HINTS[tok];
+    if (sh) {
+      stateConstraints.push(sh);
+      if (sh.state === "disabled") mentionsDisabled = true;
+      continue;
+    }
+    if (STOP_WORDS.has(tok)) continue;
+    contentTokens.push(tok);
+  }
+  // Explicit structural role words ("search button", "submit link") override
+  // weak dual-purpose content words ("search", "submit", "select").
+  const wantedRoles = explicitRoles.size > 0 ? explicitRoles : weakRoles;
+
+  const contentPhrase = contentTokens.join(" ");
+
+  let best: { cand: Candidate; score: number; key: string } | null = null;
+  let second: { cand: Candidate; score: number; key: string } | null = null;
+  const seenKeys = new Map<string, number>();
+
   for (const c of cands) {
     const n = normName(c.name);
-    if (n.length < LEX_MIN_CHARS || !/[a-z\u00C0-\u024F]/i.test(n)) continue;
-    if (!new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRe(n)}([^\\p{L}\\p{N}]|$)`, "iu").test(t)) continue;
-    const k = candKey(c); if (!hits.has(k)) hits.set(k, c);
-    if (hits.size > 1) return null;
+    const foldedName = foldText(n);
+    if (foldedName.length < LEX_MIN_CHARS || !HAS_LETTER_RE.test(foldedName)) continue;
+
+    const candTokens = tokenizeFolded(foldedName);
+    if (!candTokens.length) continue;
+    const candPhrase = candTokens.join(" ");
+
+    let nameScore = 0;
+
+    // Tier A: exact folded name match (either full target or content phrase)
+    if (foldedTarget === foldedName || (contentPhrase && (contentPhrase === foldedName || contentPhrase === candPhrase))) {
+      nameScore = 1.35;
+    } else if (containsWholePhrase(foldedTarget, foldedName) || (candPhrase !== foldedName && containsWholePhrase(foldedTarget, candPhrase))) {
+      // Tier B: candidate's complete normalized name is spelled as a whole phrase in the target.
+      const matchedQueryTokens = contentTokens.length
+        ? contentTokens.filter((qt) => candTokens.some((ct) => ct === qt || ct.startsWith(qt))).length / contentTokens.length
+        : 1;
+      nameScore = 1.10 + 0.15 * matchedQueryTokens + Math.min(0.08, candTokens.length * 0.02);
+    } else if (contentTokens.length > 0) {
+      // Tier C: token overlap + prefix + substring + edit-distance-1 fuzzy matching.
+      let sumSim = 0;
+      let matchedCount = 0;
+      let matchedCandCount = 0;
+      const usedCand = new Set<number>();
+      for (const qt of contentTokens) {
+        let bestSim = 0;
+        let bestIdx = -1;
+        for (let ci = 0; ci < candTokens.length; ci++) {
+          const sim = tokenSimilarity(qt, candTokens[ci]);
+          if (sim > bestSim) { bestSim = sim; bestIdx = ci; }
+        }
+        if (bestSim > 0) {
+          sumSim += bestSim;
+          matchedCount++;
+          if (bestIdx >= 0 && !usedCand.has(bestIdx)) { usedCand.add(bestIdx); matchedCandCount++; }
+        }
+      }
+      if (matchedCount > 0) {
+        const queryCoverage = sumSim / contentTokens.length;
+        if (queryCoverage >= 0.55) {
+          const candCoverage = matchedCandCount / candTokens.length;
+          const phraseBonus = contentTokens.length >= 2 && containsWholePhrase(candPhrase, contentPhrase) ? 0.18 : 0;
+          const leadingBonus = tokenSimilarity(contentTokens[0], candTokens[0]) >= 0.76 ? 0.05 : 0;
+          nameScore = queryCoverage * 0.80 + candCoverage * 0.15 + phraseBonus + leadingBonus;
+        }
+      }
+    }
+
+    if (nameScore <= 0) continue;
+
+    // Role synonym bonus / mild mismatch penalty
+    let bonus = 0;
+    const roleLower = c.role.toLowerCase();
+    if (wantedRoles.size > 0) {
+      if (wantedRoles.has(roleLower)) bonus += 0.22;
+      else if (hasPureRoleWord) bonus -= 0.05;
+    }
+
+    // State hint awareness (*checked, *disabled, *expanded, *selected, etc.)
+    const parsed = c.states ? null : parseCandidateLine(c.line);
+    const states = c.states ?? parsed?.states ?? [];
+    const val = c.value ?? parsed?.value;
+    const hasState = (st: string): boolean => {
+      if (st === "disabled" && val === "disabled") return true;
+      for (const s of states) {
+        if (s === st) return true;
+        if (s.startsWith(st + "=") && s !== st + "=false") return true;
+      }
+      return false;
+    };
+
+    for (const sc of stateConstraints) {
+      const present = hasState(sc.state);
+      bonus += present === sc.want ? 0.22 : -0.12;
+    }
+    if (!mentionsDisabled && hasState("disabled")) bonus -= 0.02;
+
+    const score = nameScore + bonus;
+    if (score < LEX_MIN_SCORE) continue;
+
+    const stateSig = states.length ? states.slice().sort().join(",") : (val === "disabled" ? "disabled" : "");
+    const key = `${candKey(c)}\u0000${stateSig}`;
+    const prev = seenKeys.get(key);
+    if (prev !== undefined && prev >= score) continue;
+    seenKeys.set(key, score);
+
+    if (!best || score > best.score) {
+      if (best && best.key !== key) second = best;
+      best = { cand: c, score, key };
+    } else if (best.key !== key && (!second || score > second.score)) {
+      second = { cand: c, score, key };
+    }
   }
-  return hits.size === 1 ? [...hits.values()][0] : null;
+
+  if (!best) return null;
+  if (second && best.score - second.score < LEX_MIN_MARGIN) return null;
+  return best.cand;
 }
 
 // Warm the TLS connection at hub start so the first find is not the slow one.
@@ -153,19 +420,144 @@ export function activeProvider(): Provider {
 }
 
 // ── Candidates from the snapshot text ────────────────────────────────────────
-export interface Candidate { ref: number; role: string; name: string; line: string }
+export interface Candidate {
+  ref: number;
+  role: string;
+  name: string;
+  line: string;
+  value?: string;
+  states?: string[];
+}
 
-// Matches `  [12] button "Search" =state` — one ref per line. Range lines like
-// `[13-43] button … ×31 collapsed` are skipped on purpose: the hub asks for an
-// uncollapsed snapshot so every control keeps its own ref and name.
-const CAND_RE = /^\s*\[(\d+)\]\s+(\S+)\s*(.*)$/;
+export interface ParsedTail {
+  value?: string;
+  rawValue?: string;
+  states: string[];
+}
+
+function unescapeQuoted(raw: string): string {
+  return raw.replace(/\\(["\\])/g, "$1");
+}
+
+function readQuoted(s: string, start: number): { text: string; raw: string; end: number } | null {
+  if (s[start] !== '"') return null;
+  let i = start + 1;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === "\\") { i += 2; continue; }
+    if (ch === '"') {
+      const inner = s.slice(start + 1, i);
+      return { text: unescapeQuoted(inner), raw: s.slice(start, i + 1), end: i + 1 };
+    }
+    i++;
+  }
+  return null;
+}
+
+/** Extract `=value` and `*state` tokens from the portion of a snapshot line after the quoted name. */
+export function parseTail(tail: string): ParsedTail {
+  const states: string[] = [];
+  let value: string | undefined;
+  let rawValue: string | undefined;
+  let i = 0;
+  const n = tail.length;
+  while (i < n) {
+    while (i < n && tail[i] <= " ") i++;
+    if (i >= n) break;
+    if (tail[i] === "*") {
+      const start = i + 1;
+      let end = start;
+      while (end < n && tail[end] > " ") end++;
+      if (end > start) states.push(tail.slice(start, end));
+      i = end;
+      continue;
+    }
+    if (tail[i] === "=") {
+      const eqStart = i;
+      i++;
+      if (i < n && tail[i] === '"') {
+        const q = readQuoted(tail, i);
+        if (q) {
+          value = q.text;
+          i = q.end;
+          // Preserve optional trailing note such as `(8 chars, hidden)` on password fields.
+          const noteMatch = /^\s+\([^)]*\)/.exec(tail.slice(i));
+          if (noteMatch) i += noteMatch[0].length;
+          rawValue = tail.slice(eqStart, i);
+          continue;
+        }
+      }
+      // Unquoted value: read up to the next whitespace-preceded `*state` token or end of line.
+      const valStart = i;
+      let end = n;
+      for (let j = i; j < n; j++) {
+        if (tail[j] === "*" && j > i && tail[j - 1] <= " " && j + 1 < n && /[a-zA-Z]/.test(tail[j + 1])) {
+          end = j;
+          break;
+        }
+      }
+      const valChunk = tail.slice(valStart, end).trimEnd();
+      value = valChunk;
+      rawValue = "=" + valChunk;
+      i = end;
+      continue;
+    }
+    // Skip any unrecognized trailing token to guarantee forward progress.
+    while (i < n && tail[i] > " ") i++;
+  }
+  return { value, rawValue, states };
+}
+
+// Matches `  [12] button "Search = query" =hello *disabled` — one ref per line.
+// Range lines like `[13-43] button … ×31 collapsed` are skipped on purpose:
+// the hub asks for an uncollapsed snapshot so every control keeps its own ref and name.
+const CAND_RE = /^\s*\[(\d+)\]\s+(\S+)(?:\s+(.*))?$/;
+
+export function parseCandidateLine(line: string): (Candidate & { rawValue?: string }) | null {
+  const m = CAND_RE.exec(line);
+  if (!m) return null;
+  const ref = Number(m[1]);
+  const role = m[2];
+  const rest = (m[3] ?? "").trim();
+  let name = "";
+  let tailStr = "";
+  if (rest) {
+    if (rest[0] === '"') {
+      const q = readQuoted(rest, 0);
+      if (q) {
+        name = q.text;
+        tailStr = rest.slice(q.end).trim();
+      } else {
+        // Fallback for malformed unterminated quote
+        name = rest.slice(1);
+      }
+    } else if (rest[0] === "=" || rest[0] === "*") {
+      tailStr = rest;
+    } else {
+      const idx = rest.search(/\s+(?=[=*])/);
+      if (idx >= 0) {
+        name = rest.slice(0, idx).trim();
+        tailStr = rest.slice(idx).trim();
+      } else {
+        name = rest;
+      }
+    }
+  }
+  const { value, rawValue, states } = tailStr ? parseTail(tailStr) : { value: undefined, rawValue: undefined, states: [] };
+  const cand: Candidate & { rawValue?: string } = { ref, role, name, line: line.trim() };
+  if (value !== undefined) cand.value = value;
+  if (rawValue !== undefined) cand.rawValue = rawValue;
+  if (states.length) cand.states = states;
+  return cand;
+}
+
 export function parseCandidates(tree: string): Candidate[] {
   const out: Candidate[] = [];
   for (const line of tree.split("\n")) {
-    const m = CAND_RE.exec(line);
-    if (!m) continue;
-    const name = m[3].replace(/\s+=.*$/, "").replace(/^"(.*)"$/, "$1");
-    out.push({ ref: Number(m[1]), role: m[2], name, line: line.trim() });
+    const parsed = parseCandidateLine(line);
+    if (!parsed) continue;
+    const { rawValue: _rawValue, ...cand } = parsed;
+    out.push(cand);
   }
   return out;
 }
@@ -203,11 +595,26 @@ export function dedupeCandidates(cands: Candidate[]): { kept: Candidate[]; dropp
 // (nesting adds tokens and Jev ranks by role + name, not depth), names capped so
 // one 400-char listing title cannot eat the budget of forty others.
 export const NAME_CAP = 96;
+export const VALUE_CAP = 40;
 export function slimTree(cands: Candidate[]): string {
   return cands.map((c) => {
     const name = c.name.length > NAME_CAP ? c.name.slice(0, NAME_CAP - 1) + "…" : c.name;
-    const state = c.line.match(/\s(=\S.*)$/)?.[1];
-    return `  [${c.ref}] ${c.role} ${JSON.stringify(name)}${state ? " " + state.slice(0, 40) : ""}`;
+    const parsed = parseCandidateLine(c.line);
+    const tailParts: string[] = [];
+    const rawVal = parsed?.rawValue ?? (c.value !== undefined ? `=${JSON.stringify(c.value)}` : undefined);
+    if (rawVal) {
+      if (rawVal.length <= VALUE_CAP) {
+        tailParts.push(rawVal);
+      } else if (rawVal.startsWith('="')) {
+        const valText = parsed?.value ?? c.value ?? "";
+        tailParts.push(`=${JSON.stringify(valText.slice(0, VALUE_CAP - 4) + "…")}`);
+      } else {
+        tailParts.push(rawVal.slice(0, VALUE_CAP - 1) + "…");
+      }
+    }
+    const states = c.states ?? parsed?.states ?? [];
+    for (const s of states) tailParts.push(`*${s}`);
+    return `  [${c.ref}] ${c.role} ${JSON.stringify(name)}${tailParts.length ? " " + tailParts.join(" ") : ""}`;
   }).join("\n");
 }
 
@@ -315,15 +722,15 @@ export function buildState(inp: Common): { tree: string; cands: Candidate[]; ded
   const out: string[] = [];
   let deduped = 0;
   for (const line of raw.split("\n")) {
-    const m = CAND_RE.exec(line);
-    if (!m) {
+    const parsed = parseCandidateLine(line);
+    if (!parsed) {
       // Page text / headings: kept in place (targets are often described by
       // nearby text), whitespace flattened, capped like names.
       const t = line.trim();
       if (t) out.push("  " + (t.length > TEXT_CAP ? t.slice(0, TEXT_CAP - 1) + "…" : t));
       continue;
     }
-    const c: Candidate = { ref: Number(m[1]), role: m[2], name: m[3].replace(/\s+=.*$/, "").replace(/^"(.*)"$/, "$1"), line: line.trim() };
+    const { rawValue: _rawValue, ...c } = parsed;
     if (inp.exclude?.has(candKey(c))) continue;
     const k = candKey(c);
     if (seen.has(k)) { deduped++; continue; }
@@ -366,9 +773,13 @@ export async function findMany(inp: FindManyInput): Promise<FindResult[]> {
   let requests = 1;
   const A = r1.answers as Record<string, any>;
 
-  const toRanked = (probs: Record<string, number>): Ranked[] =>
-    Object.entries(probs)
-      .map(([ref, p]) => ({ ref: Number(ref), p, role: byRef.get(Number(ref))?.role ?? "?", name: byRef.get(Number(ref))?.name ?? "" }))
+  const toRanked = (probs?: Record<string, number>): Ranked[] =>
+    Object.entries(probs ?? {})
+      .map(([ref, p]) => {
+        const num = Number(ref);
+        const c = byRef.get(num);
+        return { ref: num, p, role: c?.role ?? "?", name: c?.name ?? "" };
+      })
       .sort((a, b) => b.p - a.p);
 
   // Second pass only when a page exceeded 255 candidates: survivors of every
@@ -378,30 +789,44 @@ export async function findMany(inp: FindManyInput): Promise<FindResult[]> {
     const q2: Record<string, any> = {};
     const allSurvivors = new Map<number, Candidate>();
     inp.targets.forEach((t, ti) => {
-      const survivors = batches.flatMap((_, bi) => toRanked(A[`where_${ti}_${bi}`].probabilities).slice(0, SHORTLIST_PER_BATCH)).map((r) => byRef.get(r.ref)!);
-      survivors.forEach((c) => allSurvivors.set(c.ref, c));
-      q2[`where_${ti}`] = Q.where(t, survivors);
+      const seenSurv = new Set<number>();
+      const survivors: Candidate[] = [];
+      for (let bi = 0; bi < batches.length; bi++) {
+        const top = toRanked(A[`where_${ti}_${bi}`]?.probabilities).slice(0, SHORTLIST_PER_BATCH);
+        for (const r of top) {
+          const cand = byRef.get(r.ref);
+          if (!cand || seenSurv.has(cand.ref)) continue;
+          seenSurv.add(cand.ref);
+          survivors.push(cand);
+          allSurvivors.set(cand.ref, cand);
+        }
+      }
+      if (survivors.length > 0) q2[`where_${ti}`] = Q.where(t, survivors);
     });
-    // The finalists only, not the whole page again: on a 1 300-ref page this is
-    // ~20 lines instead of ~13k tokens, and the lines carry role + name already.
-    const state2 = { url: inp.url, title: inp.title ?? "", page: [...allSurvivors.values()].map((c) => c.line).join("\n") };
-    const r2 = await P.systemOne({ state: state2, questions: q2 });
-    inputTokens += r2.usage.input_tokens; outputTokens += r2.usage.output_tokens; requests++;
-    calibrated &&= r2.calibrated;
-    second = r2.answers as Record<string, any>;
+    if (Object.keys(q2).length > 0) {
+      // The finalists only, not the whole page again: on a 1 300-ref page this is
+      // ~20 lines instead of ~13k tokens, and the lines carry role + name already.
+      const state2 = { url: inp.url, title: inp.title ?? "", page: [...allSurvivors.values()].map((c) => c.line).join("\n") };
+      const r2 = await P.systemOne({ state: state2, questions: q2 });
+      inputTokens += r2.usage.input_tokens; outputTokens += r2.usage.output_tokens; requests++;
+      calibrated &&= r2.calibrated;
+      second = r2.answers as Record<string, any>;
+    } else {
+      second = {};
+    }
   }
 
   return inp.targets.map((t, ti) => {
-    const a = second ? second[`where_${ti}`] : A[`where_${ti}_0`];
+    const a = batches.length > 1 ? second?.[`where_${ti}`] : A[`where_${ti}_0`];
     return {
       target: t,
-      exists: A[`exists_${ti}`].noul,
-      confidence: a.confidence,
-      ranked: toRanked(a.probabilities).slice(0, 5),
-      reached: inp.pursue ? A.reached.noul : undefined,
-      blocked: inp.pursue ? A.blocked.noul : undefined,
-      willReach: inp.pursue ? A.willReach.noul : undefined,
-      toward: inp.hint && A[`toward_${ti}`] ? { ranked: toRanked(A[`toward_${ti}`].probabilities).slice(0, 3), confidence: A[`toward_${ti}`].confidence } : undefined,
+      exists: A[`exists_${ti}`]?.noul ?? 0,
+      confidence: a?.confidence ?? 0,
+      ranked: toRanked(a?.probabilities).slice(0, 5),
+      reached: inp.pursue ? A.reached?.noul : undefined,
+      blocked: inp.pursue ? A.blocked?.noul : undefined,
+      willReach: inp.pursue ? A.willReach?.noul : undefined,
+      toward: inp.hint && A[`toward_${ti}`] ? { ranked: toRanked(A[`toward_${ti}`]?.probabilities).slice(0, 3), confidence: A[`toward_${ti}`]?.confidence ?? 0 } : undefined,
       candidates: cands.length,
       deduped,
       model: r1.model,

@@ -161,10 +161,24 @@ describe("shared hosting is not one site", () => {
     expect(sameSite("https://docs.alice.github.io/", "https://alice.github.io/")).toBe(true);
     expect(siteOf("https://a.s3.amazonaws.com/key")).toBe("a.s3.amazonaws.com");
     expect(sameSite("https://a.s3.amazonaws.com/", "https://b.s3.amazonaws.com/")).toBe(false);
+    expect(siteOf("https://a.s3.us-east-1.amazonaws.com/key")).toBe("a.s3.us-east-1.amazonaws.com");
+    expect(siteOf("https://b.s3.us-east-1.amazonaws.com/key")).toBe("b.s3.us-east-1.amazonaws.com");
+    expect(sameSite("https://a.s3.us-east-1.amazonaws.com/", "https://b.s3.us-east-1.amazonaws.com/")).toBe(false);
+    expect(siteOf("https://a.s3-us-west-2.amazonaws.com/key")).toBe("a.s3-us-west-2.amazonaws.com");
+    expect(sameSite("https://a.s3-us-west-2.amazonaws.com/", "https://b.s3-us-west-2.amazonaws.com/")).toBe(false);
+    expect(siteOf("https://a.s3-website.eu-central-1.amazonaws.com/")).toBe("a.s3-website.eu-central-1.amazonaws.com");
+    expect(sameSite("https://a.s3-website.eu-central-1.amazonaws.com/", "https://b.s3-website.eu-central-1.amazonaws.com/")).toBe(false);
     expect(sameSite("https://a.storage.googleapis.com/", "https://b.storage.googleapis.com/")).toBe(false);
     expect(sameSite("https://a.r2.dev/", "https://b.r2.dev/")).toBe(false);
     expect(sameSite("https://a.hf.space/", "https://b.hf.space/")).toBe(false);
     expect(sameSite("https://a.railway.app/", "https://b.railway.app/")).toBe(false);
+    expect(siteOf("https://alice.substack.com/p/post")).toBe("alice.substack.com");
+    expect(sameSite("https://alice.substack.com/", "https://bob.substack.com/")).toBe(false);
+    expect(sameSite("https://a.tumblr.com/", "https://b.tumblr.com/")).toBe(false);
+    expect(sameSite("https://a.wixsite.com/", "https://b.wixsite.com/")).toBe(false);
+    expect(sameSite("https://a.ondigitalocean.app/", "https://b.ondigitalocean.app/")).toBe(false);
+    expect(sameSite("https://proj-a.supabase.co/", "https://proj-b.supabase.co/")).toBe(false);
+    expect(sameSite("https://acct-a.blob.core.windows.net/", "https://acct-b.blob.core.windows.net/")).toBe(false);
   });
   test("an unset token matches nothing, not even an empty string", () => {
     expect(tokenMatches("", "")).toBe(false);

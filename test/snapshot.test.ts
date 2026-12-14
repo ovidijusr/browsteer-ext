@@ -3,8 +3,12 @@
 import { describe, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { listingPage, searchResultsPage } from "./fixtures";
-import { snapshot, collectLinks, factorUrls, accessibleName, formReport, getRef, type Filter } from "../extension/src/snapshot";
-import { typeInto, editableIn } from "../extension/src/fallback";
+import {
+  snapshot, collectLinks, factorUrls, accessibleName, formReport,
+  getRef, resolveRef, assignRef, docEpoch, isVisible, globToRegex, pickFilter,
+  type Filter,
+} from "../extension/src/snapshot";
+import { scan, typeInto, editableIn } from "../extension/src/fallback";
 
 const LISTING_URL = "https://suchen.mobile.de/fahrzeuge/details.html?id=453073528";
 const SEARCH_URL = "https://suchen.mobile.de/fahrzeuge/search.html?vc=Car&sb=p";
@@ -498,7 +502,7 @@ describe("stable monotonic lifetime refs (C1)", () => {
 });
 
 describe("bounded snapshots (maxChars & viewportOnly)", () => {
-  test("maxChars truncates cleanly at a newline boundary with guidance notice", () => {
+  test("maxChars truncates cleanly at a newline boundary with guidance notice and accurate ref count", () => {
     const doc = docOf(searchResultsPage(20), SEARCH_URL);
     const full = snapshot(doc, { maxChars: 100_000 });
     expect(full.truncated).toBeUndefined();
@@ -506,13 +510,39 @@ describe("bounded snapshots (maxChars & viewportOnly)", () => {
 
     const cut = snapshot(doc, { maxChars: 300 });
     expect(cut.truncated).toBe(true);
-    expect(cut.totalChars).toBe(full.tree.length);
     expect(cut.tree).toContain("⚠ truncated at ");
-    expect(cut.tree).toContain(`of ${full.tree.length} chars — scope with ref, pass viewportOnly:true, or save a filter`);
+    expect(cut.tree).toContain("chars — scope with ref, pass viewportOnly:true, or save a filter");
     // Body before the notice must be strictly <= maxChars and cut cleanly at a line boundary.
     const body = cut.tree.split("\n⚠ truncated at ")[0];
     expect(body.length).toBeLessThanOrEqual(300);
     expect(full.tree.startsWith(body + "\n")).toBe(true);
+    // Count/refs must match the exact number of refs actually emitted in the truncated tree.
+    const emittedRefs = body.match(/\[\d+\]/g)?.length ?? 0;
+    expect(cut.count).toBe(emittedRefs);
+    expect(cut.refs).toBe(emittedRefs);
+    expect(cut.count).toBeLessThan(full.count);
+  });
+
+  test("maxChars early-exits the DOM walk instead of inspecting the entire page", () => {
+    const buttons = Array.from({ length: 200 }, (_, i) => `<button id="b${i}">Action button number ${i + 1}</button>`).join("");
+    const doc = docOf(`<body><main>${buttons}</main></body>`, "https://app.example/huge");
+    const win = doc.defaultView as any;
+    let styleCalls = 0;
+    const origGCS = win.getComputedStyle.bind(win);
+    win.getComputedStyle = (el: Element, pseudo?: string) => {
+      styleCalls++;
+      return pseudo !== undefined ? origGCS(el, pseudo) : origGCS(el);
+    };
+    const cut = snapshot(doc, { maxChars: 200, collapse: false, dedup: false });
+    expect(cut.truncated).toBe(true);
+    // Stopped far earlier than walking all 200 buttons
+    expect(styleCalls).toBeLessThan(60);
+    const body = cut.tree.split("\n⚠ truncated at ")[0];
+    const emittedRefs = body.match(/\[\d+\]/g)?.length ?? 0;
+    expect(cut.count).toBe(emittedRefs);
+    expect(cut.refs).toBe(emittedRefs);
+    expect(cut.count).toBeGreaterThan(0);
+    expect(cut.count).toBeLessThan(20);
   });
 
   test("viewportOnly skips offscreen leaves while keeping onscreen elements and their ancestors", () => {
@@ -542,6 +572,32 @@ describe("bounded snapshots (maxChars & viewportOnly)", () => {
     expect(r.tree).toContain("main");
     expect(r.tree).not.toContain("Above");
     expect(r.tree).not.toContain("Below");
+  });
+
+  test("viewportOnly also excludes horizontally offscreen elements (left and right of innerWidth)", () => {
+    const doc = docOf(
+      `<body><main>
+        <button id="b-left">OffLeft</button>
+        <button id="b-in">Center</button>
+        <button id="b-right">OffRight</button>
+      </main></body>`,
+      "https://app.example/hscroll",
+    );
+    const win = doc.defaultView as any;
+    win.innerWidth = 800;
+    win.innerHeight = 600;
+    const box = (left: number, width: number, top = 100, height = 40) => ({
+      x: left, y: top, top, left, right: left + width, bottom: top + height, width, height,
+    });
+    (doc.body as any).getBoundingClientRect = () => box(0, 2000, 0, 600);
+    (doc.getElementById("b-left") as any).getBoundingClientRect = () => box(-250, 100);
+    (doc.getElementById("b-in") as any).getBoundingClientRect = () => box(100, 120);
+    (doc.getElementById("b-right") as any).getBoundingClientRect = () => box(950, 120);
+
+    const r = snapshot(doc, { viewportOnly: true });
+    expect(r.tree).toContain('button "Center"');
+    expect(r.tree).not.toContain("OffLeft");
+    expect(r.tree).not.toContain("OffRight");
   });
 });
 
@@ -589,5 +645,261 @@ describe("quote escaping and visibility edge cases", () => {
     expect(r.tree).not.toContain("Hidden text");
     expect(r.tree).not.toContain("Hidden btn");
     expect(r.tree).not.toContain("Invisible btn");
+  });
+});
+
+describe("R3-A: unified lifetime refs, WeakRef safety, docEpoch, perf & correctness", () => {
+  test("scan() preserves and reuses lifetime refs from snapshot() without collision or invalidation", () => {
+    const doc = docOf(
+      `<body><main><button id="snap-only">Snap Only</button><button id="shared">Shared</button><div id="visual">Canvas Label</div></main></body>`,
+      "https://app.example/scan",
+    );
+    const win = doc.defaultView as any;
+    win.innerWidth = 400;
+    win.innerHeight = 300;
+    const shared = doc.getElementById("shared")!;
+    const visual = doc.getElementById("visual")!;
+    const snapOnly = doc.getElementById("snap-only")!;
+
+    const s = snapshot(doc);
+    const refSnapOnly = Number(lines(s.tree).find((l) => l.includes('"Snap Only"'))!.match(/\[(\d+)\]/)![1]);
+    const refShared = Number(lines(s.tree).find((l) => l.includes('"Shared"'))!.match(/\[(\d+)\]/)![1]);
+    expect(resolveRef(refSnapOnly, doc)).toBe(snapOnly);
+    expect(resolveRef(refShared, doc)).toBe(shared);
+
+    // Mock rects + hit testing for scan() hitting `shared` and `visual`
+    (shared as any).getBoundingClientRect = () => ({ left: 10, top: 10, right: 110, bottom: 50, width: 100, height: 40 });
+    (visual as any).getBoundingClientRect = () => ({ left: 10, top: 70, right: 130, bottom: 110, width: 120, height: 40 });
+    (doc as any).elementFromPoint = (x: number, y: number) => {
+      if (x >= 10 && x <= 110 && y >= 10 && y <= 50) return shared;
+      if (x >= 10 && x <= 130 && y >= 70 && y <= 110) return visual;
+      return doc.body;
+    };
+
+    const sc = scan(doc, { step: 20 });
+    expect(sc.epoch).toBe(s.epoch);
+    // Shared element keeps its exact lifetime ref from snapshot()!
+    expect(sc.tree).toContain(`[${refShared}] button "Shared"`);
+    // Newly discovered visual element gets a fresh higher lifetime ref (no collision with snapOnly/shared)
+    const visualLine = lines(sc.tree).find((l) => l.includes('"Canvas Label"'))!;
+    const refVisual = Number(visualLine.match(/\[(\d+)\]/)![1]);
+    expect(refVisual).toBeGreaterThan(refShared);
+    expect(refVisual).not.toBe(refSnapOnly);
+    // Both old snapshot refs and new scan refs stay live!
+    expect(resolveRef(refSnapOnly, doc)).toBe(snapOnly);
+    expect(resolveRef(refShared, doc)).toBe(shared);
+    expect(resolveRef(refVisual, doc)).toBe(visual);
+  });
+
+  test("snapshot() returns a stable epoch per Document that differs across Documents", () => {
+    const doc1 = docOf(`<body><button>One</button></body>`, "https://app.example/a");
+    const doc2 = docOf(`<body><button>Two</button></body>`, "https://app.example/b");
+    const s1a = snapshot(doc1);
+    const s1b = snapshot(doc1);
+    const s2 = snapshot(doc2);
+
+    expect(s1a.epoch).toMatch(/^[a-z0-9]{6}$/);
+    expect(s1b.epoch).toBe(s1a.epoch);
+    expect(docEpoch(doc1)).toBe(s1a.epoch);
+    expect(s2.epoch).toMatch(/^[a-z0-9]{6}$/);
+    expect(s2.epoch).toBe(docEpoch(doc2));
+    expect(s2.epoch).not.toBe(s1a.epoch);
+  });
+
+  test("resolveRef returns null for detached elements and never reuses their refs", () => {
+    const doc = docOf(`<body><button id="a">A</button><button id="b">B</button></body>`, "https://app.example/detach");
+    const a = doc.getElementById("a")!;
+    const b = doc.getElementById("b")!;
+    const refA = assignRef(a);
+    const refB = assignRef(b);
+    expect(resolveRef(refA, doc)).toBe(a);
+    expect(resolveRef(refB, doc)).toBe(b);
+
+    a.remove();
+    expect(resolveRef(refA, doc)).toBeNull();
+    expect(getRef(refA, doc)).toBeUndefined();
+
+    const c = doc.createElement("button");
+    c.textContent = "C";
+    doc.body.appendChild(c);
+    const refC = assignRef(c);
+    expect(refC).toBeGreaterThan(refB);
+    expect(refC).not.toBe(refA);
+    expect(resolveRef(refC, doc)).toBe(c);
+  });
+
+  test("chromeSet and dropSet prune subtrees before calling getComputedStyle or getBoundingClientRect", () => {
+    const doc = docOf(
+      `<body>
+        <main><button id="keep">Keep</button></main>
+        <div class="ad-banner"><span id="ad-child">Promo</span><button id="ad-btn">Ad</button></div>
+        <footer id="foot"><a id="foot-link" href="/terms">Terms</a><span id="foot-span">Copyright</span></footer>
+      </body>`,
+      "https://app.example/prune",
+    );
+    const win = doc.defaultView as any;
+    const styledEls = new Set<Element>();
+    const rectEls = new Set<Element>();
+    const origGCS = win.getComputedStyle.bind(win);
+    win.getComputedStyle = (el: Element, pseudo?: string) => {
+      styledEls.add(el);
+      return pseudo !== undefined ? origGCS(el, pseudo) : origGCS(el);
+    };
+    const origRect = (win.Element.prototype as any).getBoundingClientRect;
+    (win.Element.prototype as any).getBoundingClientRect = function (...a: any[]) {
+      rectEls.add(this);
+      const r = origRect.apply(this, a);
+      return r.width || r.height ? r : { x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 30, width: 100, height: 30 };
+    };
+
+    const filter: Filter = { name: "no-ads", match: "app.example/*", drop: [".ad-banner"] };
+    const r = snapshot(doc, { filters: [filter] });
+    expect(r.chrome).toBe(1);
+    expect(r.dropped.subtrees).toBe(1);
+    expect(r.tree).toContain('button "Keep"');
+    expect(r.tree).not.toContain("Terms");
+    expect(r.tree).not.toContain("Promo");
+
+    for (const prunedId of ["foot", "foot-link", "foot-span", "ad-child", "ad-btn"]) {
+      const el = doc.getElementById(prunedId)!;
+      expect(styledEls.has(el)).toBe(false);
+      expect(rectEls.has(el)).toBe(false);
+    }
+    const adBanner = doc.querySelector(".ad-banner")!;
+    expect(styledEls.has(adBanner)).toBe(false);
+    expect(rectEls.has(adBanner)).toBe(false);
+  });
+
+  test("isVisible() detects display:none, opacity:0, visibility:hidden and [hidden] ancestors (both native checkVisibility and fallback)", () => {
+    const doc = docOf(
+      `<body>
+        <div style="display:none"><a id="in-none" href="/a">A</a></div>
+        <div style="opacity:0"><a id="in-op" href="/b">B</a></div>
+        <div style="visibility:hidden"><a id="in-vis" href="/c">C</a></div>
+        <div hidden><a id="in-hidden" href="/d">D</a></div>
+        <div aria-hidden="true"><a id="in-aria" href="/e">E</a></div>
+        <div><a id="shown" href="/f">F</a></div>
+      </body>`,
+      "https://app.example/vis2",
+    );
+    expect(isVisible(doc.getElementById("in-none")!)).toBe(false);
+    expect(isVisible(doc.getElementById("in-op")!)).toBe(false);
+    expect(isVisible(doc.getElementById("in-vis")!)).toBe(false);
+    expect(isVisible(doc.getElementById("in-hidden")!)).toBe(false);
+    expect(isVisible(doc.getElementById("in-aria")!)).toBe(false);
+    expect(isVisible(doc.getElementById("shown")!)).toBe(true);
+
+    // Also verify the ancestor-walk fallback when checkVisibility is unavailable
+    for (const id of ["in-none", "in-op", "in-vis", "in-hidden", "in-aria", "shown"]) {
+      (doc.getElementById(id) as any).checkVisibility = undefined;
+    }
+    expect(isVisible(doc.getElementById("in-none")!)).toBe(false);
+    expect(isVisible(doc.getElementById("in-op")!)).toBe(false);
+    expect(isVisible(doc.getElementById("in-vis")!)).toBe(false);
+    expect(isVisible(doc.getElementById("in-hidden")!)).toBe(false);
+    expect(isVisible(doc.getElementById("in-aria")!)).toBe(false);
+    expect(isVisible(doc.getElementById("shown")!)).toBe(true);
+  });
+
+  test("sensitive autocomplete fields (cc-number, cc-csc, cc-exp, one-time-code, current/new-password) are masked", () => {
+    const doc = docOf(
+      `<body><form>
+        <label for="cc">Card</label><input id="cc" autocomplete="billing cc-number" value="4111222233334444">
+        <label for="csc">CVC</label><input id="csc" autocomplete="cc-csc" value="987">
+        <label for="exp">Exp</label><input id="exp" autocomplete="cc-exp" value="09/29">
+        <label for="otp">Code</label><input id="otp" autocomplete="one-time-code" value="654321">
+        <label for="npw">New</label><input id="npw" autocomplete="new-password" value="s3cr3tPass">
+        <label for="em">Email</label><input id="em" autocomplete="email" value="ada@example.com">
+      </form></body>`,
+      "https://app.example/pay",
+    );
+    const snap = snapshot(doc);
+    for (const secret of ["4111222233334444", "987", "09/29", "654321", "s3cr3tPass"]) {
+      expect(snap.tree).not.toContain(secret);
+    }
+    expect(snap.tree).toContain("16 chars, hidden");
+    expect(snap.tree).toContain("6 chars, hidden");
+    expect(snap.tree).toContain("ada@example.com");
+
+    const fr = formReport(doc);
+    for (const secret of ["4111222233334444", "987", "09/29", "654321", "s3cr3tPass"]) {
+      expect(fr.text).not.toContain(secret);
+    }
+    expect(fr.text).toContain("ada@example.com");
+  });
+
+  test("globToRegex escapes literal '?' in query strings and anchors host patterns cleanly", () => {
+    const re = globToRegex("example.com/search?q=bmw&page=*");
+    expect(re.test("example.com/search?q=bmw&page=2")).toBe(true);
+    expect(re.test("www.example.com/search?q=bmw&page=2")).toBe(true);
+    // '?' must NOT act as regex optional-char quantifier for 'h'
+    expect(re.test("example.com/searc?q=bmw&page=2")).toBe(false);
+    expect(re.test("example.com/searchq=bmw&page=2")).toBe(false);
+    // Host anchoring rejects spoofed domains or query-string mirrors
+    expect(re.test("evil.com/?next=example.com/search?q=bmw&page=2")).toBe(false);
+    expect(re.test("notexample.com/search?q=bmw&page=2")).toBe(false);
+
+    const hostOnly = globToRegex("mobile.de");
+    expect(hostOnly.test("mobile.de/fahrzeuge")).toBe(true);
+    expect(hostOnly.test("suchen.mobile.de/fahrzeuge")).toBe(true);
+    expect(hostOnly.test("mobile.de.evil.org/fahrzeuge")).toBe(false);
+    expect(hostOnly.test("notmobile.de/fahrzeuge")).toBe(false);
+
+    const f: Filter = { name: "q", match: "example.com/search?tab=ev*" };
+    expect(pickFilter([f], "https://example.com/search?tab=ev&p=1")?.name).toBe("q");
+    expect(pickFilter([f], "https://evil.com/example.com/search?tab=ev")).toBeNull();
+  });
+
+  test("interactiveOnly skips getBoundingClientRect on non-interactive leaf elements", () => {
+    const doc = docOf(
+      `<body><main>
+        <div class="card">
+          <span id="s1">2024</span><span id="s2">12,000 km</span><span id="s3">EV</span>
+          <button id="btn">Buy</button>
+        </div>
+      </main></body>`,
+      "https://app.example/perf",
+    );
+    const win = doc.defaultView as any;
+    const rectEls = new Set<Element>();
+    const origRect = (win.Element.prototype as any).getBoundingClientRect;
+    (win.Element.prototype as any).getBoundingClientRect = function (...a: any[]) {
+      rectEls.add(this);
+      const r = origRect.apply(this, a);
+      return r.width || r.height ? r : { x: 10, y: 10, top: 10, left: 10, right: 110, bottom: 40, width: 100, height: 30 };
+    };
+    const r = snapshot(doc, { interactiveOnly: true });
+    expect(r.tree).toContain('button "Buy"');
+    expect(rectEls.has(doc.getElementById("btn")!)).toBe(true);
+    expect(rectEls.has(doc.getElementById("s1")!)).toBe(false);
+    expect(rectEls.has(doc.getElementById("s2")!)).toBe(false);
+    expect(rectEls.has(doc.getElementById("s3")!)).toBe(false);
+  });
+
+  test("hasRealControlDescendant inspects open shadowRoot so pointer cards don't swallow shadow buttons", () => {
+    const doc = docOf(
+      `<body><style>.card { cursor: pointer }</style><div class="card"><my-cta></my-cta><span>Card caption</span></div></body>`,
+      "https://app.example/shadow-card",
+    );
+    const cta = doc.querySelector("my-cta")!;
+    cta.attachShadow({ mode: "open" }).innerHTML = `<button>Buy now</button>`;
+    const r = snapshot(doc, { interactiveOnly: true });
+    expect(r.tree).toContain('button "Buy now"');
+    expect(r.tree).not.toContain('clickable "Card caption"');
+  });
+
+  test("getHoverPointerRules cache invalidates when a rule is dynamically inserted into an existing stylesheet", () => {
+    const doc = docOf(
+      `<body><style id="st">.other { color: red }</style><div class="dyn-day">21</div></body>`,
+      "https://app.example/dyn-css",
+    );
+    const before = snapshot(doc, { interactiveOnly: true });
+    expect(before.tree).not.toContain('clickable "21"');
+
+    const sheet = (doc.getElementById("st") as HTMLStyleElement).sheet!;
+    sheet.insertRule(".dyn-day:hover { cursor: pointer }", sheet.cssRules.length);
+
+    const after = snapshot(doc, { interactiveOnly: true });
+    expect(after.tree).toContain('clickable "21"');
   });
 });

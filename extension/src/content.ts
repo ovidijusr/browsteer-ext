@@ -8,7 +8,7 @@
 //
 import { ext } from "./ext";
 import {
-  snapshot, collectLinks, formReport, getRef, clean, isVisible,
+  snapshot, collectLinks, formReport, getRef, docEpoch, clean, isVisible,
   absoluteHref, accessibleName, roleOf, type Filter,
 } from "./snapshot";
 import { guardClick, guardPress } from "./guard";
@@ -65,10 +65,13 @@ function resolve(ref: number): Element {
   return el;
 }
 
+// Active cancellable ops in this content script, keyed by request id (_reqId).
+const activeCancelables = new Map<string, () => void>();
+
 // Settle detection lives in background.ts (unthrottled) and is driven lazily:
 // no 24/7 document-wide MutationObserver runs on idle pages. armSettleObserver
-// attaches only during click/pulse windows, emits throttled (30ms) tabMutated
-// pings to background.ts, and disconnects automatically (max 3s).
+// attaches only during action/pulse windows, emits throttled (30ms) tabMutated
+// pings to background.ts, and disconnects automatically (max 30s).
 let mutations = 0;
 let settleObserver: MutationObserver | null = null;
 let settleDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -81,8 +84,17 @@ function sendMutatedPing() {
   try { Promise.resolve(ext.runtime.sendMessage({ type: "tabMutated" })).catch(() => {}); } catch {}
 }
 
-function armSettleObserver(durationMs = 2000, emitPing = true) {
-  const capped = Math.min(Math.max(200, Number(durationMs) || 2000), 3000);
+function disarmSettleObserver() {
+  if (settleDisconnectTimer) { clearTimeout(settleDisconnectTimer); settleDisconnectTimer = null; }
+  settleEmitPing = false;
+  if (pendingMutPing) { clearTimeout(pendingMutPing); pendingMutPing = null; }
+  if (settleObserver) { settleObserver.disconnect(); settleObserver = null; }
+}
+
+function armSettleObserver(maxWaitMs = 2000, emitPing = true) {
+  const raw = Number(maxWaitMs);
+  if (Number.isFinite(raw) && raw <= 0) return;
+  const capped = Math.min(Math.max(200, Number.isFinite(raw) ? raw : 2000), 30_000);
   if (emitPing) settleEmitPing = true;
   if (!settleObserver) {
     try {
@@ -105,12 +117,7 @@ function armSettleObserver(durationMs = 2000, emitPing = true) {
     } catch {}
   }
   if (settleDisconnectTimer) clearTimeout(settleDisconnectTimer);
-  settleDisconnectTimer = setTimeout(() => {
-    settleDisconnectTimer = null;
-    settleEmitPing = false;
-    if (pendingMutPing) { clearTimeout(pendingMutPing); pendingMutPing = null; }
-    if (settleObserver) { settleObserver.disconnect(); settleObserver = null; }
-  }, capped);
+  settleDisconnectTimer = setTimeout(disarmSettleObserver, capped);
 }
 
 function pulse() {
@@ -127,7 +134,7 @@ function doClick(ref: number, confirm = false, watchSettle = false, settleMs?: n
   const el = resolve(ref) as HTMLElement;
   guardClick(el, confirm);
   el.scrollIntoView({ block: "center" });
-  armSettleObserver(settleMs ?? 2000, watchSettle);
+  if (settleMs !== 0) armSettleObserver(settleMs ?? 2000, watchSettle);
   const before = mutations;
   const r = el.getBoundingClientRect();
   const x = r.left + r.width / 2, y = r.top + r.height / 2;
@@ -148,7 +155,7 @@ function hitTarget(el: HTMLElement, x: number, y: number): HTMLElement {
 
 function doClickAt(x: number, y: number, confirm = false, watchSettle = false, settleMs?: number) {
   guardClick(deepElementAt(document, x, y), confirm, "browser_click({ x, y, confirm: true })");
-  armSettleObserver(settleMs ?? 2000, watchSettle);
+  if (settleMs !== 0) armSettleObserver(settleMs ?? 2000, watchSettle);
   const before = mutations;
   const r = clickAt(document, x, y);
   return { url: location.href, mutations: before, pulse: true, hit: r.hit };
@@ -243,7 +250,7 @@ function fileInputFor(el: Element): HTMLInputElement | null {
   return null;
 }
 
-function doSelect(ref: number, value: string) {
+function doSelect(ref: number, value: string, watchSettle = false, settleMs?: number) {
   const el = resolve(ref);
   if (!(el instanceof HTMLSelectElement)) {
     throw new Error(`ref ${ref} is not a <select> (it's ${el.tagName.toLowerCase()}). Use browser_fill for text inputs or browser_click for custom dropdowns.`);
@@ -258,6 +265,7 @@ function doSelect(ref: number, value: string) {
     const list = opts.map((o) => o.text.trim()).filter(Boolean).slice(0, 40).join(", ");
     throw new Error(`No option matching "${value}" in select [${ref}]. Options: ${list}`);
   }
+  if (watchSettle && settleMs !== 0) armSettleObserver(settleMs ?? 2000, true);
   el.focus();
   el.value = match.value;
   el.dispatchEvent(new Event("input", { bubbles: true }));
@@ -291,6 +299,69 @@ function doRead(ref: number) {
   return { url: location.href, text };
 }
 
+const MAX_FETCH_BYTES = 10 * 1024 * 1024;
+const TEXT_MIME_RE = /^(text\/|application\/(json|xml|javascript|xhtml\+xml|x-www-form-urlencoded)|image\/svg\+xml|.*\+(json|xml))/i;
+
+async function readStreamCapped(res: Response, cap: number, signal?: AbortSignal): Promise<{ bytes: Uint8Array; truncated: boolean }> {
+  if (signal?.aborted) {
+    try { await res.body?.cancel(); } catch {}
+    throw new Error("Cancelled");
+  }
+  const reader = res.body?.getReader?.();
+  if (!reader) {
+    const full = new Uint8Array(await res.arrayBuffer());
+    if (signal?.aborted) throw new Error("Cancelled");
+    if (full.length > cap) return { bytes: full.subarray(0, cap), truncated: true };
+    return { bytes: full, truncated: false };
+  }
+  const onAbort = () => { try { reader.cancel(); } catch {} };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        try { await reader.cancel(); } catch {}
+        throw new Error("Cancelled");
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        const remaining = cap - total;
+        if (value.byteLength > remaining) {
+          if (remaining > 0) chunks.push(value.subarray(0, remaining));
+          total = cap + 1;
+          truncated = true;
+          try { await reader.cancel(); } catch {}
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+        if (total >= cap + 1) {
+          truncated = true;
+          try { await reader.cancel(); } catch {}
+          break;
+        }
+      }
+    }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    try { reader.releaseLock(); } catch {}
+  }
+  if (signal?.aborted) throw new Error("Cancelled");
+  const outLen = truncated ? cap : total;
+  const out = new Uint8Array(outLen);
+  let off = 0;
+  for (const c of chunks) {
+    const take = Math.min(c.byteLength, outLen - off);
+    if (take <= 0) break;
+    out.set(take === c.byteLength ? c : c.subarray(0, take), off);
+    off += take;
+  }
+  return { bytes: out, truncated };
+}
+
 // fetch AS THE PAGE: the request carries the page's Origin/Referer, so same-origin
 // APIs that reject extension-origin requests (a site's own /graphql → 403) answer
 // normally. Firefox needs `content.fetch` for that; in Chrome a content script's
@@ -298,22 +369,74 @@ function doRead(ref: number) {
 // default for cross-origin reads.
 async function pageFetch(p: any) {
   const w: any = globalThis as any;
-  const method = String(p.method ?? "GET").toUpperCase();
-  // Never follow redirects natively: background.ts validates every hop with followSafely.
-  const init = { method, credentials: "include", headers: p.headers ?? {}, body: method === "GET" || method === "HEAD" ? undefined : p.body, redirect: "error" };
-  // Objects handed to the page's fetch must live in the page compartment (cloneInto), else
-  // "Permission denied to access property 'constructor'". Read the body as text — a page-side
-  // ArrayBuffer is just as unreachable. (Text-only is fine: this op exists for page APIs.)
-  const res = w.content?.fetch && w.cloneInto ? await w.content.fetch(String(p.url), w.cloneInto(init, window)) : await fetch(String(p.url), init as RequestInit);
-  const txt: string = await res.text();
-  const bytes = new TextEncoder().encode(txt);
-  const MAX_FETCH_BYTES = 10 * 1024 * 1024;
-  if (bytes.length > MAX_FETCH_BYTES) {
-    throw new Error(`Response body is ${(bytes.length / (1024 * 1024)).toFixed(1)} MB (limit 10 MB)`);
+  const reqId = typeof p?._reqId === "string" && p._reqId ? p._reqId : null;
+  const ac = new AbortController();
+  if (reqId) activeCancelables.set(reqId, () => ac.abort());
+  try {
+    const method = String(p.method ?? "GET").toUpperCase();
+    const rawCap = Number(p.maxBytes ?? p.maxItemBytes ?? MAX_FETCH_BYTES);
+    const cap = Math.min(Number.isFinite(rawCap) && rawCap > 0 ? rawCap : MAX_FETCH_BYTES, MAX_FETCH_BYTES);
+    // Never follow redirects natively: background.ts validates every hop with followSafely.
+    const baseInit = { method, credentials: "include", headers: p.headers ?? {}, body: method === "GET" || method === "HEAD" ? undefined : p.body, redirect: "error" };
+    // Objects handed to the page's fetch must live in the page compartment (cloneInto), else
+    // "Permission denied to access property 'constructor'".
+    const usePageFetch = Boolean(w.content?.fetch && w.cloneInto);
+    const res: Response = usePageFetch
+      ? await w.content.fetch(String(p.url), w.cloneInto(baseInit, window))
+      : await fetch(String(p.url), { ...baseInit, signal: ac.signal } as RequestInit);
+    if (ac.signal.aborted) {
+      try { await res.body?.cancel(); } catch {}
+      throw new Error("Cancelled");
+    }
+    const contentType = String(res.headers.get("content-type") ?? "");
+    const cl = Number(res.headers.get("content-length"));
+    if (p.skipBinary === true && !TEXT_MIME_RE.test(contentType)) {
+      try { await res.body?.cancel(); } catch {}
+      const bytes = Number.isFinite(cl) && cl >= 0 ? cl : 0;
+      return { status: res.status, contentType, finalUrl: String(res.url), bytes, size: bytes, binarySkipped: true, text: "" };
+    }
+    let bytes: Uint8Array;
+    let truncated = false;
+    if (usePageFetch) {
+      // Page-compartment ReadableStream/ArrayBuffer may not cross compartments cleanly in Firefox;
+      // fall back to text() if streaming fails.
+      try {
+        const r = await readStreamCapped(res, cap, ac.signal);
+        bytes = r.bytes;
+        truncated = r.truncated;
+      } catch (e: any) {
+        if (ac.signal.aborted) throw new Error("Cancelled");
+        const txt: string = await res.text();
+        if (ac.signal.aborted) throw new Error("Cancelled");
+        const enc = new TextEncoder().encode(txt);
+        if (enc.length > cap) {
+          bytes = enc.subarray(0, cap);
+          truncated = true;
+        } else {
+          bytes = enc;
+        }
+      }
+    } else {
+      const r = await readStreamCapped(res, cap, ac.signal);
+      bytes = r.bytes;
+      truncated = r.truncated;
+    }
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000) as unknown as number[]);
+    return {
+      status: res.status,
+      contentType,
+      finalUrl: String(res.url),
+      size: bytes.length,
+      ...(truncated ? { truncated: true } : {}),
+      bodyBase64: btoa(bin),
+    };
+  } catch (e: any) {
+    if (ac.signal.aborted) throw new Error("Cancelled");
+    throw e;
+  } finally {
+    if (reqId) activeCancelables.delete(reqId);
   }
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000) as unknown as number[]);
-  return { status: res.status, contentType: String(res.headers.get("content-type") ?? ""), finalUrl: String(res.url), size: bytes.length, bodyBase64: btoa(bin) };
 }
 
 // Escape hatch: raw HTML when the a11y snapshot flattens away needed detail.
@@ -351,10 +474,11 @@ function keyCodeFor(key: string): string {
   if (/^[a-zA-Z]$/.test(key)) return `Key${key.toUpperCase()}`;
   return KEYS[key] ?? key;
 }
-function doPress(key: string, ref?: number, confirm = false) {
+function doPress(key: string, ref?: number, confirm = false, watchSettle = false, settleMs?: number) {
   const el = ((ref != null ? resolve(ref) : document.activeElement) as HTMLElement) ?? document.body;
   // Enter and Space activate things: the focused control, or the form the field is in.
   guardPress(el, key, confirm);
+  if (watchSettle && settleMs !== 0) armSettleObserver(settleMs ?? 2000, true);
   el.focus?.();
   const code = keyCodeFor(key);
   const keyCode =
@@ -408,8 +532,8 @@ function selectorFor(el: Element): string {
 }
 
 let pickerActive = false;
-function startPicker(): Promise<any> {
-  return new Promise((resolve) => {
+function startPicker(reqId?: string): Promise<any> {
+  return new Promise((resolve, reject) => {
     if (pickerActive) return resolve({ cancelled: true, error: "picker already active" });
     pickerActive = true;
     const box = document.createElement("div");
@@ -419,7 +543,16 @@ function startPicker(): Promise<any> {
     tip.textContent = "Browsteer: click an element to pick it, Esc to cancel";
     document.body.append(box, tip);
     let current: Element | null = null;
+    let done = false;
 
+    const teardown = () => {
+      document.removeEventListener("mousemove", onMove, true);
+      document.removeEventListener("click", onClick, true);
+      document.removeEventListener("keydown", onKey, true);
+      box.remove(); tip.remove();
+      pickerActive = false;
+      if (reqId) activeCancelables.delete(reqId);
+    };
     const onMove = (e: MouseEvent) => {
       const el = document.elementFromPoint(e.clientX, e.clientY);
       if (!el || el === box || el === tip) return;
@@ -432,11 +565,9 @@ function startPicker(): Promise<any> {
       Object.assign(tip.style, { top: `${tr}px`, left: `${Math.max(0, r.left)}px` });
     };
     const finish = (result: any) => {
-      document.removeEventListener("mousemove", onMove, true);
-      document.removeEventListener("click", onClick, true);
-      document.removeEventListener("keydown", onKey, true);
-      box.remove(); tip.remove();
-      pickerActive = false;
+      if (done) return;
+      done = true;
+      teardown();
       if (result && result.selector) {
         try { ext.storage.local.set({ lastPick: result }); } catch {}
         toast(`Picked ${result.selector} (${result.matchCount} on the page)`);
@@ -456,6 +587,14 @@ function startPicker(): Promise<any> {
       });
     };
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") finish({ cancelled: true }); };
+    if (reqId) {
+      activeCancelables.set(reqId, () => {
+        if (done) return;
+        done = true;
+        teardown();
+        reject(new Error("Cancelled"));
+      });
+    }
     document.addEventListener("mousemove", onMove, true);
     document.addEventListener("click", onClick, true);
     document.addEventListener("keydown", onKey, true);
@@ -481,11 +620,56 @@ interface WaitForParams {
   enabled?: string | number;
   urlIncludes?: string;
   timeoutMs?: number;
+  _reqId?: string;
+}
+
+function collectShadowRoots(root: Document | ShadowRoot | Element, visibleOnly = false, out: ShadowRoot[] = []): ShadowRoot[] {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  let node: Node | null = walker.nextNode();
+  while (node) {
+    const el = node as Element;
+    const sr = el.shadowRoot;
+    if (sr && (!visibleOnly || isVisible(el))) {
+      out.push(sr);
+      collectShadowRoots(sr, visibleOnly, out);
+    }
+    node = walker.nextNode();
+  }
+  return out;
+}
+
+function deepQuerySelector(root: Document | ShadowRoot | Element, selector: string): Element | null {
+  const direct = root.querySelector(selector);
+  if (direct) return direct;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  let node: Node | null = walker.nextNode();
+  while (node) {
+    const sr = (node as Element).shadowRoot;
+    if (sr) {
+      const found = deepQuerySelector(sr, selector);
+      if (found) return found;
+    }
+    node = walker.nextNode();
+  }
+  return null;
+}
+
+function shadowVisibleText(sr: ShadowRoot): string {
+  let out = "";
+  for (const ch of Array.from(sr.childNodes)) {
+    if (ch.nodeType === Node.TEXT_NODE) {
+      out += ch.nodeValue ?? "";
+    } else if (ch instanceof Element && isVisible(ch)) {
+      out += (ch as HTMLElement).innerText ?? ch.textContent ?? "";
+    }
+  }
+  return out;
 }
 
 function doWaitFor(params: WaitForParams = {}) {
   const rawTimeout = Number(params?.timeoutMs ?? 10_000);
   const timeoutMs = Math.min(Math.max(Number.isFinite(rawTimeout) ? rawTimeout : 10_000, 100), 30_000);
+  const reqId = typeof params?._reqId === "string" && params._reqId ? params._reqId : null;
 
   const hasText = typeof params?.text === "string" && params.text.length > 0;
   const hasTextGone = typeof params?.textGone === "string" && params.textGone.length > 0;
@@ -504,24 +688,29 @@ function doWaitFor(params: WaitForParams = {}) {
     // mutations when the target text is absent never force layout reflow.
     let rawText: string | null = null;
     let innerText: string | null = null;
+    let visibleShadows: ShadowRoot[] | null = null;
     const getRaw = () => (rawText ??= document.body?.textContent ?? "");
     const getInner = () => (innerText ??= document.body?.innerText ?? "");
-    if (hasText) {
-      if (!getRaw().includes(params.text!) || !getInner().includes(params.text!)) {
-        pending.push(`text "${params.text}"`);
+    const getVisibleShadows = () => (visibleShadows ??= collectShadowRoots(document, true));
+    const hasVisibleInDoc = (needle: string): boolean => {
+      if (getRaw().includes(needle) && getInner().includes(needle)) return true;
+      for (const sr of getVisibleShadows()) {
+        if ((sr.textContent ?? "").includes(needle) && shadowVisibleText(sr).includes(needle)) return true;
       }
+      return false;
+    };
+    if (hasText && !hasVisibleInDoc(params.text!)) {
+      pending.push(`text "${params.text}"`);
     }
-    if (hasTextGone) {
-      if (getRaw().includes(params.textGone!) && getInner().includes(params.textGone!)) {
-        pending.push(`textGone "${params.textGone}"`);
-      }
+    if (hasTextGone && hasVisibleInDoc(params.textGone!)) {
+      pending.push(`textGone "${params.textGone}"`);
     }
-    if (hasSelector && !document.querySelector(params.selector!)) pending.push(`selector "${params.selector}"`);
-    if (hasSelectorGone && document.querySelector(params.selectorGone!)) pending.push(`selectorGone "${params.selectorGone}"`);
+    if (hasSelector && !deepQuerySelector(document, params.selector!)) pending.push(`selector "${params.selector}"`);
+    if (hasSelectorGone && deepQuerySelector(document, params.selectorGone!)) pending.push(`selectorGone "${params.selectorGone}"`);
     if (hasEnabled) {
       const el = typeof params.enabled === "number"
         ? getRef(params.enabled)
-        : document.querySelector(String(params.enabled));
+        : deepQuerySelector(document, String(params.enabled));
       if (!el || !el.isConnected || (el as any).disabled === true || el.getAttribute("aria-disabled") === "true") {
         pending.push(`enabled ${typeof params.enabled === "number" ? `[${params.enabled}]` : `"${params.enabled}"`}`);
       }
@@ -541,6 +730,27 @@ function doWaitFor(params: WaitForParams = {}) {
     let timer: ReturnType<typeof setTimeout> | null = null;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let lastCheck = 0;
+    const observedShadows = new WeakSet<ShadowRoot>();
+
+    const obsOpts: MutationObserverInit = {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      ...(hasSelector || hasSelectorGone || typeof params.enabled === "string"
+        ? {}
+        : { attributeFilter: ["disabled", "aria-disabled", "class", "style", "hidden"] }),
+    };
+
+    const attachShadows = () => {
+      if (!observer) return;
+      for (const sr of collectShadowRoots(document)) {
+        if (!observedShadows.has(sr)) {
+          observedShadows.add(sr);
+          try { observer.observe(sr, obsOpts); } catch {}
+        }
+      }
+    };
 
     const cleanup = () => {
       if (observer) { observer.disconnect(); observer = null; }
@@ -548,6 +758,7 @@ function doWaitFor(params: WaitForParams = {}) {
       window.removeEventListener("hashchange", check);
       if (debounceTimer != null) { clearTimeout(debounceTimer); debounceTimer = null; }
       if (timer != null) { clearTimeout(timer); timer = null; }
+      if (reqId) activeCancelables.delete(reqId);
     };
 
     const check = () => {
@@ -555,6 +766,7 @@ function doWaitFor(params: WaitForParams = {}) {
       lastCheck = Date.now();
       if (debounceTimer != null) { clearTimeout(debounceTimer); debounceTimer = null; }
       try {
+        attachShadows();
         if (unmet().length === 0) {
           done = true;
           cleanup();
@@ -577,14 +789,18 @@ function doWaitFor(params: WaitForParams = {}) {
       }
     };
 
+    if (reqId) {
+      activeCancelables.set(reqId, () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        rejectPromise(new Error("Cancelled"));
+      });
+    }
+
     observer = new MutationObserver(scheduleCheck);
-    observer.observe(document.documentElement ?? document, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-      attributes: true,
-      attributeFilter: ["disabled", "aria-disabled", "class", "style", "hidden"],
-    });
+    observer.observe(document.documentElement ?? document, obsOpts);
+    attachShadows();
     window.addEventListener("popstate", check);
     window.addEventListener("hashchange", check);
 
@@ -764,16 +980,18 @@ function handleOp(op: string, params: any): unknown {
     case "type": { const el = resolve(params.ref); return { url: location.href, el: about(el), ...typeInto(el, String(params.value ?? ""), { commit: !!params.commit }) }; }
     case "dialogs": return { url: location.href, policy: setDialogPolicy({ confirm: params?.confirm, prompt: params?.prompt }), seen: drainDialogs() };
     case "pulse": return pulse();
+    case "armSettle": armSettleObserver(params?.maxWaitMs ?? params?.settleMs ?? 2000, params?.emitPing !== false); return { armed: true };
+    case "disarmSettle": disarmSettleObserver(); return { armed: false };
     case "fill": return doFill(params.ref, params.value);
-    case "select": return doSelect(params.ref, params.value);
+    case "select": return doSelect(params.ref, params.value, params?.watchSettle === true, params?.settleMs);
     case "upload": return doUpload(params.ref, params.files);
     case "options": return doOptions(params.ref);
     case "read": return doRead(params.ref);
     case "html": return doHtml(params.ref, params.clean ?? true, params.up ?? 0, params.offset ?? 0, params.maxBytes ?? 50_000);
-    case "press": return doPress(params.key, params.ref, params.confirm === true);
+    case "press": return doPress(params.key, params.ref, params.confirm === true, params?.watchSettle === true, params?.settleMs);
     case "waitFor": return doWaitFor(params);
     case "batch": return doBatch(params);
-    case "pick": return startPicker(); // returns a Promise (waits for the user)
+    case "pick": return startPicker(typeof params?._reqId === "string" ? params._reqId : undefined); // returns a Promise (waits for the user)
     case "pageFetch": return pageFetch(params);
     default: throw new Error(`Unknown op '${op}'`);
   }
@@ -782,19 +1000,40 @@ function handleOp(op: string, params: any): unknown {
 // Re-exported so the bundle keeps the symbol even if a future op needs it.
 void isVisible;
 
+const REF_EPOCH_OPS = new Set(["click", "fill", "select", "read", "options", "upload", "batch", "fillForm", "type", "href"]);
+
 ext.runtime.onMessage.addListener(
   (msg: any, _sender: unknown, sendResponse: (r: unknown) => void) => {
     if (!msg || typeof msg.op !== "string") return false; // not for us (e.g. popup msgs)
     // Only the background relays ops; a message from anywhere else is not one.
     if ((_sender as any)?.id !== ext.runtime.id || (_sender as any)?.tab) return false;
+    if (msg.op === "cancel") {
+      const cancelId = String(msg.cancelId ?? msg.params?.cancelId ?? "");
+      const fn = activeCancelables.get(cancelId);
+      if (fn) {
+        activeCancelables.delete(cancelId);
+        try { fn(); } catch {}
+      }
+      sendResponse({ ok: true, result: { cancelled: Boolean(fn) } });
+      return false;
+    }
     // The background checked this tab's site a moment ago; if the page has since
     // moved to another host, that check no longer describes it.
     const expect = msg.params?.expectHost;
-    if (typeof expect === "string" && expect !== location.hostname.toLowerCase()) {
+    const normExpect = typeof expect === "string" ? expect.toLowerCase().replace(/\.+$/, "") : null;
+    const normLoc = location.hostname.toLowerCase().replace(/\.+$/, "");
+    if (normExpect !== null && normExpect !== normLoc) {
       sendResponse({ ok: false, error: `The tab moved to ${location.hostname} while this request was on its way, so nothing was done. Take a new browser_snapshot.` });
       return false;
     }
-    if (msg.op !== "pick" && msg.op !== "pulse") { working(); touchDialogs(); }
+    // Reject stale refs from a previous document epoch before touching the DOM.
+    if (REF_EPOCH_OPS.has(msg.op) && typeof msg.params?.expectEpoch === "string" && msg.params.expectEpoch.length > 0) {
+      if (docEpoch(document) !== msg.params.expectEpoch) {
+        sendResponse({ ok: false, error: "Stale ref from previous page (document changed). Re-snapshot first." });
+        return false;
+      }
+    }
+    if (msg.op !== "pick" && msg.op !== "pulse" && msg.op !== "armSettle" && msg.op !== "disarmSettle") { working(); touchDialogs(); }
     // handleOp may return a value or a Promise (pick waits for a click) — await both.
     Promise.resolve()
       .then(() => handleOp(msg.op, msg.params))

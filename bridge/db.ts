@@ -131,21 +131,29 @@ const getVersionStmt = db.query<{ filter_json: string }, { $name: string }>(
   `SELECT filter_json FROM filters WHERE name = $name`
 );
 
+let filterCache: { path: string; filters: Filter[] } | null = null;
+
 /** Insert or update a filter by name; bumps `version`. Returns the stored filter. */
 export function upsertFilter(f: Filter): Filter {
   const prev = getVersionStmt.get({ $name: f.name });
   const prevVersion = prev ? (JSON.parse(prev.filter_json).version ?? 0) : 0;
   const stored: Filter = { ...f, version: prevVersion + 1 };
   upsertStmt.run({ $name: f.name, $match: f.match, $json: JSON.stringify(stored), $now: Date.now() });
+  filterCache = null;
   return stored;
 }
 
 export function listFilters(): Filter[] {
-  return listStmt.all().map((r) => JSON.parse(r.filter_json) as Filter);
+  if (filterCache && filterCache.path === DB_PATH) return [...filterCache.filters];
+  const filters = listStmt.all().map((r) => JSON.parse(r.filter_json) as Filter);
+  filterCache = { path: DB_PATH, filters };
+  return [...filters];
 }
 
 export function deleteFilter(name: string): boolean {
-  return deleteStmt.run({ $name: name }).changes > 0;
+  const deleted = deleteStmt.run({ $name: name }).changes > 0;
+  if (deleted) filterCache = null;
+  return deleted;
 }
 
 // ── Target memos (Jev bypass) ────────────────────────────────────────────────
@@ -215,4 +223,10 @@ export function dbFiles(): string[] {
 /** Drop action-log rows older than maxAgeMs; returns how many went. */
 export function pruneActions(maxAgeMs: number): number {
   return db.prepare("DELETE FROM actions WHERE ts < $before").run({ $before: Date.now() - maxAgeMs }).changes;
+}
+/** Checkpoint WAL and close the SQLite handle cleanly on shutdown. */
+export function closeDb(): void {
+  filterCache = null;
+  try { db.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch {}
+  try { db.close(false); } catch {}
 }

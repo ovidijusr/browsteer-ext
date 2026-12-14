@@ -36,25 +36,66 @@ const DEFAULTS: Config = {
   downloadDir: join(homedir(), "Downloads", "browsteer"), uploadDir: join(homedir(), "Downloads", "browsteer-upload"), logDays: 30,
 };
 const CONFIG_PATH = join(DATA_DIR, "config.json");
+type ConfigCache = { path: string; mtimeMs: number; size: number; ino: number; config: Config };
+let configCache: ConfigCache | null = null;
+
+function currentConfigPath(): string {
+  return process.env.BROWSTEER_DB_DIR ? join(process.env.BROWSTEER_DB_DIR, "config.json") : CONFIG_PATH;
+}
+
+function cloneConfig(c: Config): Config {
+  return {
+    ...c,
+    extensions: [...c.extensions],
+    ...(c.targeting ? { targeting: { ...c.targeting } } : {}),
+  };
+}
+
+/** Invalidate the in-memory config cache (mainly for tests). */
+export function resetConfigCache(): void {
+  configCache = null;
+}
 
 export function loadConfig(): Config {
+  const path = currentConfigPath();
+  let mtimeMs = -1, size = -1, ino = -1;
+  try {
+    const st = statSync(path);
+    mtimeMs = st.mtimeMs;
+    size = st.size;
+    ino = st.ino;
+  } catch {}
+  if (
+    configCache &&
+    configCache.path === path &&
+    configCache.mtimeMs === mtimeMs &&
+    configCache.size === size &&
+    configCache.ino === ino
+  ) {
+    return cloneConfig(configCache.config);
+  }
   let raw: any = {};
-  try { raw = JSON.parse(readFileSync(CONFIG_PATH, "utf8")); } catch {}
-  const c: Config = { ...DEFAULTS };
+  if (mtimeMs !== -1) {
+    try { raw = JSON.parse(readFileSync(path, "utf8")); } catch {}
+  }
+  const c: Config = { ...DEFAULTS, extensions: [] };
   for (const k of ["jev", "siteLock", "fetchWrite", "fetchAnySite"] as const) if (typeof raw[k] === "boolean") c[k] = raw[k];
   if (Array.isArray(raw.extensions)) c.extensions = raw.extensions.filter((x: unknown) => typeof x === "string");
   if (typeof raw.downloadDir === "string" && raw.downloadDir) c.downloadDir = expandHome(raw.downloadDir);
   if (typeof raw.uploadDir === "string" && raw.uploadDir) c.uploadDir = expandHome(raw.uploadDir);
   if (Number.isFinite(raw.logDays) && raw.logDays > 0) c.logDays = raw.logDays;
   if (raw.targeting && typeof raw.targeting === "object" && !Array.isArray(raw.targeting)) c.targeting = raw.targeting;
-  return c;
+  configCache = { path, mtimeMs, size, ino, config: c };
+  return cloneConfig(c);
 }
 
 /** Merge keys into config.json, keeping whatever else the user wrote there. */
 export function updateConfig(patch: Partial<Config>): void {
+  const path = currentConfigPath();
   let raw: any = {};
-  try { raw = JSON.parse(readFileSync(CONFIG_PATH, "utf8")); } catch {}
-  writePrivate(CONFIG_PATH, JSON.stringify({ ...raw, ...patch }, null, 2) + "\n");
+  try { raw = JSON.parse(readFileSync(path, "utf8")); } catch {}
+  writePrivate(path, JSON.stringify({ ...raw, ...patch }, null, 2) + "\n");
+  resetConfigCache();
 }
 
 export function expandHome(p: string): string {
@@ -63,7 +104,7 @@ export function expandHome(p: string): string {
 
 /** Create/overwrite a file only this user can read. */
 export function writePrivate(path: string, data: string): void {
-  mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   writeFileSync(path, data, { mode: 0o600 });
   try { chmodSync(path, 0o600); } catch {} // mode above only applies on create
 }

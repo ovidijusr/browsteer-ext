@@ -389,9 +389,10 @@ describe("MCP wire contract (bridge/mcp.ts)", () => {
     expect(props.extract!.type).toBe("string");
   });
 
-  test("browser_do steps schema exposes Phase 1 fillForm, select, waitFor, and read properties", () => {
+  test("browser_do steps schema exposes Phase 1 fillForm, select, waitFor, read, and Round 3 finalSnapshot", () => {
     const doTool = byName.get("browser_do")!;
-    const stepsProp = doTool.inputSchema!.properties!.steps as {
+    const props = doTool.inputSchema!.properties!;
+    const stepsProp = props.steps as {
       type?: unknown;
       items?: { properties?: Record<string, { type?: unknown; [k: string]: unknown }> };
     };
@@ -403,5 +404,23 @@ describe("MCP wire contract (bridge/mcp.ts)", () => {
     expect(stepProps!.select).toBeDefined();
     expect(stepProps!.waitFor).toBeDefined();
     expect(stepProps!.read).toBeDefined();
+    expect(props.finalSnapshot).toBeDefined();
+    expect(props.finalSnapshot!.enum).toEqual(["diff", "interactive", "full", "none"]);
+  });
+
+  test("Round 3 schema efficiency & bounds: tools/list <= 21000 bytes, settleMs & bounds present", () => {
+    const wireBytes = Buffer.byteLength(JSON.stringify({ tools }));
+    expect(wireBytes).toBeLessThanOrEqual(21_000);
+
+    const serialized = JSON.stringify(tools);
+    expect(serialized).not.toContain('"propertyNames"');
+    expect(serialized).not.toContain('"additionalProperties":false');
+    expect(serialized).not.toContain('"required":[]');
+
+    expect(byName.get("browser_press")!.inputSchema!.properties!.settleMs).toBeDefined();
+    expect(byName.get("browser_select")!.inputSchema!.properties!.settleMs).toBeDefined();
+    expect(byName.get("browser_links")!.inputSchema!.properties!.limit!.maximum).toBe(500);
+    expect(byName.get("browser_requests")!.inputSchema!.properties!.limit!.maximum).toBe(200);
+    expect(byName.get("browser_html")!.inputSchema!.properties!.offset!.minimum).toBe(0);
   });
 });
