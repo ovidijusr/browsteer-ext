@@ -78,10 +78,20 @@ const pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) 
 let seq = 0;
 /** Tracks the current control request id across async callExtension calls for end-to-end cancellation. */
 const reqContext = new AsyncLocalStorage<string>();
+type DeferredSnapshotCapture = {
+  sn?: any;
+  snapshotError?: string;
+  mode: "diff" | "interactive" | "full";
+  snapOpts: NonNullable<ReturnType<typeof buildSnapshotOpts>>;
+  prevTree: string | null;
+  prevUrl: string | null;
+};
 type OpContext = {
   reqId?: string;
   progress?: (done: number, total: number, message: string) => void;
   isCancelled?: () => boolean;
+  /** Internal: when browser_do embeds snapshotOpts on its trailing step, capture the embedded snapshot/error instead of formatting inline or making a 2nd RT. */
+  captureSnapshot?: DeferredSnapshotCapture;
 };
 
 function isCancelled(ctl: Controller, reqId?: string): boolean {
@@ -193,7 +203,7 @@ function resolveBrowser(ctl: Controller, name: string): string {
 // Ops that can legitimately change the URL — drift after one of these is expected.
 const MAY_NAVIGATE = new Set(["navigate", "click", "press", "fill", "select", "upload", "find", "pursue"]);
 // Ops whose payload is big enough that answering about the wrong page is a real cost.
-const HEAVY_READ = new Set(["snapshot", "html", "links", "form"]);
+const HEAVY_READ = new Set(["snapshot", "html", "links", "form", "scan"]);
 
 function noteUrl(ctl: Controller, url?: string): string {
   if (!url) return "";
@@ -342,6 +352,9 @@ function siteCheck(ctl: Controller, op: string, url: string | undefined): string
   if (site === ctl.site || ACTION_RESULT.has(op)) return null;
   return lockMessage(ctl.site, site);
 }
+const NEED_SITE_MSG = "Site lock is active; visit or snapshot a page first to establish the session site.";
+const SENSITIVE_FIELD_RE = /\b(password|passcode|pin|cvv|cvc|card|otp|secret|token)\b/i;
+const PAGE_GUARD_RE = /so it was not activated|cannot be undone|submits a payment form/i;
 function lockMessage(home: string, other: string): string {
   return `This session is locked to ${home}, and this tab is on ${other}. Nothing from ${other} was returned. ` +
     `Go back with browser_navigate to a ${home} address, or ask the user to choose "Let Claude move to another site" under More in the Browsteer popup. ` +
@@ -487,7 +500,7 @@ async function settledClick(
   ctl: Controller,
   ref: number | { x: number; y: number },
   maxMs = 1500,
-  confirm = true,
+  confirm = false,
   snapshotOpts?: ReturnType<typeof buildSnapshotOpts>,
 ): Promise<any> {
   const r = await callExtension(ctl, "click", {
@@ -719,11 +732,11 @@ async function compare(ctl: Controller, p: any, ctx?: OpContext): Promise<Res> {
   const runClone = ({ key, clone }: { key: string; clone: Controller }) =>
     actionContext.run(whoFor(clone), () => compareOne(clone, key, steps, check, p.continue === true, ctx));
   let rows: CompareRow[];
-  const firstNonYoloIdx = !sharedSite.value && steps.length > 0 && loadConfig().siteLock
+  const firstNonYoloIdx = !sharedSite.value && loadConfig().siteLock
     ? clones.findIndex(({ key }) => !browsers.get(key)?.data.yolo)
     : -1;
   if (firstNonYoloIdx >= 0) {
-    // Establish the site lock on the first non-YOLO browser before running action steps on others.
+    // Establish the site lock on the first non-YOLO browser before querying or acting on others.
     const firstRow = await runClone(clones[firstNonYoloIdx]);
     const rest = await Promise.all(clones.filter((_, idx) => idx !== firstNonYoloIdx).map(runClone));
     rows = [];
@@ -878,15 +891,28 @@ function formatInlineSnapshot(
   return `\n\nSnapshot (${mode}, ${sn.count} refs):\n${tree}`;
 }
 
-/** Inline snapshot helper for navigate / tab open / wait_for / click / select / press / upload. */
+/** Inline snapshot helper for navigate / tab open / wait_for / click / select / press / upload / fill. */
 async function inlineSnapshot(
   ctl: Controller,
   mode: unknown,
   prevUrl?: string | null,
   embedded?: any,
   snapOpts?: ReturnType<typeof buildSnapshotOpts>,
+  snapshotError?: unknown,
+  ctx?: OpContext,
 ): Promise<string> {
   if (mode !== "diff" && mode !== "interactive" && mode !== "full") return "";
+  if (ctx?.captureSnapshot) {
+    if (typeof snapshotError === "string" && snapshotError.length > 0) {
+      ctx.captureSnapshot.snapshotError = snapshotError;
+    } else if (embedded && typeof embedded === "object" && typeof embedded.tree === "string") {
+      ctx.captureSnapshot.sn = embedded;
+    }
+    return "";
+  }
+  if (typeof snapshotError === "string" && snapshotError.length > 0) {
+    return `\n(Snapshot unavailable: ${snapshotError})`;
+  }
   const opts = snapOpts ?? buildSnapshotOpts(ctl, mode)!;
   if (embedded && typeof embedded === "object" && typeof embedded.tree === "string") {
     return formatInlineSnapshot(ctl, mode, embedded, opts, prevUrl);
@@ -1163,7 +1189,7 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
     }
     case "links": {
       try {
-        const r = await callExtension(ctl, "links", { ref: p.ref, limit: p.limit ?? 200 });
+        const r = await callExtension(ctl, "links", { ref: p.ref, limit: p.limit ?? 200, ...epochParam(ctl) });
         const refuse = driftRefusal(ctl, "links", r.url, prevMayNavigate);
         if (refuse) return fail(refuse);
         logAction({ tab_url: r.url, tool: "links", ref: p.ref ?? null, ok: true, element_count: r.links.length });
@@ -1178,7 +1204,7 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
     }
     case "form": {
       try {
-        const r = await callExtension(ctl, "form", { ref: p.ref });
+        const r = await callExtension(ctl, "form", { ref: p.ref, ...epochParam(ctl) });
         const refuse = driftRefusal(ctl, "form", r.url, prevMayNavigate);
         if (refuse) return fail(refuse);
         noteEpoch(ctl, r);
@@ -1210,7 +1236,7 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
       logAction({ tab_url: r?.url, tool: "click", ref: typeof target === "number" ? target : null, value: typeof target === "number" ? undefined : `${target.x},${target.y}`, ok: true, detail: elDetail(r) });
       const pin = maybeAutoPin(ctl, r?.tabId);
       const urlNote = noteUrl(ctl, r?.url);
-      const snap = snapOpts ? await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts) : "";
+      const snap = snapOpts ? await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts, r?.snapshotError, ctx) : "";
       return ok(`Clicked ${what}.${fmtSettle(r)}${deadClickHint(r)}${pin}${urlNote}${snap}`);
     } catch (e: any) { logAction({ tool: "click", ref: p.ref ?? null, ok: false, error: e.message }); return fail(e.message); }
     case "fill": try {
@@ -1222,12 +1248,12 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
           ...epochParam(ctl),
           ...(snapOpts ? { snapshotOpts: snapOpts } : {}),
         });
-        logAction({ tab_url: r?.url, tool: "fill", ref: p.ref, value: redact(p.value), ok: r.stuck, detail: { how: r.how, ...elDetail(r) } });
+        logAction({ tab_url: r?.url, tool: "fill", ref: p.ref, value: redact(p.value), ok: r.stuck !== false, detail: { how: r.how, ...elDetail(r) } });
         const urlNote = noteUrl(ctl, r?.url);
-        const snap = snapOpts ? await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts) : "";
-        const isSensitive = r?.sensitive === true || r?.redacted === true || r?.value === "[redacted]";
+        const snap = snapOpts ? await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts, r?.snapshotError, ctx) : "";
+        const isSensitive = r?.sensitive === true || r?.redacted === true || r?.value === "[redacted]" || r?.el?.type === "password" || SENSITIVE_FIELD_RE.test(String(r?.el?.name ?? r?.field ?? ""));
         const shownVal = isSensitive ? "[redacted]" : JSON.stringify(r.value);
-        return ok(`Typed into [${p.ref}] ${r.field} via ${r.how}: value now ${shownVal}${r.stuck ? "" : " ⚠ differs from what was typed"}.${urlNote}${snap}`);
+        return ok(`Typed into [${p.ref}] ${r.field} via ${r.how}: value now ${shownVal}${r.stuck === false ? " ⚠ differs from what was typed" : ""}.${urlNote}${snap}`);
       }
       const r = await callExtension(ctl, "fill", {
         ref: p.ref, value: p.value,
@@ -1236,13 +1262,13 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
       });
       logAction({ tab_url: r?.url, tool: "fill", ref: p.ref, value: redact(p.value), ok: true, detail: elDetail(r) });
       const urlNote = noteUrl(ctl, r?.url);
-      const snap = snapOpts ? await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts) : "";
-      const isSensitive = r?.sensitive === true || r?.redacted === true || r?.value === "[redacted]" || r?.el?.type === "password" || /\bpassword\b/i.test(String(r?.el?.name ?? ""));
+      const snap = snapOpts ? await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts, r?.snapshotError, ctx) : "";
+      const isSensitive = r?.sensitive === true || r?.redacted === true || r?.value === "[redacted]" || r?.el?.type === "password" || SENSITIVE_FIELD_RE.test(String(r?.el?.name ?? ""));
       const shownVal = isSensitive ? "[redacted]" : JSON.stringify(p.value);
       return ok(`Filled [${p.ref}] with ${shownVal}.${urlNote}${snap}`);
     } catch (e: any) { logAction({ tool: "fill", ref: p.ref, value: redact(p.value), ok: false, error: e.message }); return fail(e.message); }
     case "scan": try {
-      const r = await callExtension(ctl, "scan", { ref: p.ref, step: p.step, limit: p.limit });
+      const r = await callExtension(ctl, "scan", { ref: p.ref, step: p.step, limit: p.limit, ...epochParam(ctl) });
       const refuse = driftRefusal(ctl, "scan", r.url, prevMayNavigate);
       if (refuse) return fail(refuse);
       noteEpoch(ctl, r);
@@ -1279,7 +1305,7 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
       logAction({ tab_url: r?.url, tool: "upload", ref: p.ref, value: list, ok: true, detail: { how: r.how } });
       const pin = maybeAutoPin(ctl, r?.tabId);
       const urlNote = noteUrl(ctl, r?.url);
-      const snap = snapOpts ? await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts) : "";
+      const snap = snapOpts ? await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts, r?.snapshotError, ctx) : "";
       return ok(`Uploaded ${list} to [${p.ref}] (${r.how}).${pin}${urlNote}${snap}`);
     } catch (e: any) { logAction({ tool: "upload", ref: p.ref ?? null, ok: false, error: e.message }); return fail(e.message); }
     case "select": try {
@@ -1294,7 +1320,7 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
       });
       logAction({ tab_url: r?.url, tool: "select", ref: p.ref, value: "[redacted]", ok: true, detail: elDetail(r) });
       const urlNote = noteUrl(ctl, r?.url);
-      const snap = snapOpts ? await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts) : "";
+      const snap = snapOpts ? await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts, r?.snapshotError, ctx) : "";
       return ok(`Selected "${r.selected}" in [${p.ref}].${urlNote}${snap}`);
     } catch (e: any) { logAction({ tool: "select", ref: p.ref, value: "[redacted]", ok: false, error: e.message }); return fail(e.message); }
     case "options": try { const r = await callExtension(ctl, "options", { ref: p.ref, ...epochParam(ctl) }); logAction({ tool: "options", ref: p.ref, ok: true }); return ok(r.options.join("\n")); } catch (e: any) { return fail(e.message); }
@@ -1320,7 +1346,7 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
         const pin = maybeAutoPin(ctl, r?.tabId);
         const readyNote = r?.ready === false ? " ⚠ page still loading." : "";
         if (snapOpts) {
-          const snap = await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts);
+          const snap = await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts, r?.snapshotError, ctx);
           return ok(`Navigated to ${finalUrl}.${readyNote}${pin}${snap}`);
         }
         return ok(`Navigated to ${finalUrl}.${readyNote} Re-snapshot to inspect.${pin}`);
@@ -1343,18 +1369,19 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
       const r = await callExtension(ctl, "waitFor", {
         text: p.text, textGone: p.textGone, selector: p.selector, selectorGone: p.selectorGone,
         enabled: p.enabled, urlIncludes: p.urlIncludes, networkIdleMs: p.networkIdleMs, timeoutMs,
+        ...epochParam(ctl),
         ...(snapOpts ? { snapshotOpts: snapOpts } : {}),
       }, timeoutMs + 5_000);
       const pin = maybeAutoPin(ctl, r?.tabId);
       const urlNote = noteUrl(ctl, r?.url);
       logAction({ tab_url: r?.url ?? ctl.lastUrl, tool: "wait_for", ok: true });
-      const snap = snapOpts ? await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts) : "";
+      const snap = snapOpts ? await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts, r?.snapshotError, ctx) : "";
       return ok(`Matched in ${r.waitedMs ?? 0} ms (${r.url ?? ctl.lastUrl ?? ""}).${pin}${urlNote}${snap}`);
     } catch (e: any) { logAction({ tool: "wait_for", ok: false, error: e.message }); return fail(e.message); }
     case "html": try {
       const rawMaxBytes = Number(p.maxBytes ?? p.maxChars ?? 50_000);
       const maxBytes = Math.min(Math.max(1, Number.isFinite(rawMaxBytes) ? rawMaxBytes : 50_000), 100_000);
-      const r = await callExtension(ctl, "html", { ref: p.ref, clean: p.clean ?? true, up: p.up ?? 0, offset: p.offset ?? 0, maxBytes });
+      const r = await callExtension(ctl, "html", { ref: p.ref, clean: p.clean ?? true, up: p.up ?? 0, offset: p.offset ?? 0, maxBytes, ...epochParam(ctl) });
       const refuse = driftRefusal(ctl, "html", r?.url, prevMayNavigate);
       if (refuse) { logAction({ tab_url: r?.url, tool: "html", ok: false, error: "drift refused" }); return fail(refuse); }
       logAction({ tab_url: r?.url, tool: "html", ref: p.ref ?? null, ok: true });
@@ -1381,7 +1408,7 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
         const readyNote = r?.ready === false ? " ⚠ page still loading." : "";
         const atNote = finalUrl ? ` at ${finalUrl}` : "";
         if (snapOpts) {
-          const snap = await inlineSnapshot(ctl, p.snapshot, null, r?.snapshot, snapOpts);
+          const snap = await inlineSnapshot(ctl, p.snapshot, null, r?.snapshot, snapOpts, r?.snapshotError, ctx);
           return ok(`Opened tab ${r.tabId}${atNote}${p.background ? " in the background" : ""} and pinned to it.${readyNote}${snap}`);
         }
         return ok(`Opened tab ${r.tabId}${atNote}${p.background ? " in the background" : ""} and pinned to it.${readyNote}`);
@@ -1416,7 +1443,7 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
       });
       logAction({ tab_url: r?.url, tool: "press", value: p.key, ref: p.ref ?? null, ok: true });
       const urlNote = noteUrl(ctl, r?.url);
-      const snap = snapOpts ? await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts) : "";
+      const snap = snapOpts ? await inlineSnapshot(ctl, p.snapshot, prevUrl, r?.snapshot, snapOpts, r?.snapshotError, ctx) : "";
       return ok(`Pressed ${p.key}.${urlNote}${snap}`);
     } catch (e: any) { logAction({ tool: "press", value: p.key, ref: p.ref ?? null, ok: false, error: e.message }); return fail(e.message); }
     case "pick": try {
@@ -1426,7 +1453,11 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
       return ok(`Picked: ${r.selector}\nmatches: ${r.matchCount}× (${r.matchCount === 1 ? "container/root-like" : "repeating-item-like"})\ntag: ${r.tag}\ntext: ${JSON.stringify(r.text)}`);
     } catch (e: any) { logAction({ tool: "pick", ok: false, error: e.message }); return fail(e.message); }
     case "save_filter": try {
-      if (siteLockOn(ctl) && ctl.site) {
+      if (siteLockOn(ctl)) {
+        if (!ctl.site) {
+          logAction({ tool: "save_filter", value: p.name, ok: false, error: "site lock" });
+          return fail(NEED_SITE_MSG);
+        }
         if (!filterTargetsSite(String(p.match ?? ""), ctl.site)) {
           logAction({ tool: "save_filter", value: p.name, ok: false, error: "site lock" });
           return fail(`This session is locked to ${ctl.site}; filter match ${JSON.stringify(p.match)} must target ${ctl.site} (no cross-site or wildcard host patterns).`);
@@ -1442,12 +1473,19 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
       return ok(`Saved filter '${p.name}' (v${stored.version}) for ${p.match}. It now auto-applies on matching pages.`);
     } catch (e: any) { logAction({ tool: "save_filter", value: p.name, ok: false, error: e.message }); return fail(e.message); }
     case "list_filters": {
+      if (siteLockOn(ctl) && !ctl.site) {
+        return fail(NEED_SITE_MSG);
+      }
       const allFs = listFilters();
       const fs = siteLockOn(ctl) && ctl.site ? allFs.filter((f) => filterTargetsSite(f.match, ctl.site!)) : allFs;
       return ok(fs.length ? fs.map((f) => `• ${f.name}  →  ${f.match}\n    root=${f.root ?? "—"}  drop=${f.drop?.length ?? 0}  dropText=${f.dropText?.length ?? 0}`).join("\n") : "No filters saved yet.");
     }
     case "delete_filter": {
-      if (siteLockOn(ctl) && ctl.site) {
+      if (siteLockOn(ctl)) {
+        if (!ctl.site) {
+          logAction({ tool: "delete_filter", value: p.name, ok: false, error: "site lock" });
+          return fail(NEED_SITE_MSG);
+        }
         const existing = listFilters().find((f) => f.name === p.name);
         if (existing && !filterTargetsSite(existing.match, ctl.site)) {
           logAction({ tool: "delete_filter", value: p.name, ok: false, error: "site lock" });
@@ -1747,14 +1785,33 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
           const f = await timed("act", () => callExtension(ctl, "fill", { ref: top.ref, value: p.value, ...epochParam(ctl) }));
           ctl.lastOpMayNavigate = true;
           logAction({ tab_url: snap.url, tool: "find", ref: top.ref, value: target, ok: true, element_count: r.candidates, detail: { ...detail, outcome: "filled", fillValue: redact(p.value) } });
-          return ok(`${header}\nFilled [${top.ref}] ${top.role} ${JSON.stringify(top.name)} (${pct(top.p)}) with ${JSON.stringify(p.value)}.${noteUrl(ctl, f?.url)}\nRunner-up: ${r.ranked[1] ? `[${r.ranked[1].ref}] ${JSON.stringify(r.ranked[1].name)} ${pct(r.ranked[1].p)}` : "none"}.`);
+          const isSensitive =
+            f?.sensitive === true ||
+            f?.redacted === true ||
+            f?.value === "[redacted]" ||
+            f?.el?.type === "password" ||
+            SENSITIVE_FIELD_RE.test(String(f?.el?.name ?? "")) ||
+            SENSITIVE_FIELD_RE.test(top.name) ||
+            SENSITIVE_FIELD_RE.test(target);
+          const shownVal = isSensitive ? "[redacted]" : JSON.stringify(p.value);
+          return ok(`${header}\nFilled [${top.ref}] ${top.role} ${JSON.stringify(top.name)} (${pct(top.p)}) with ${shownVal}.${noteUrl(ctl, f?.url)}\nRunner-up: ${r.ranked[1] ? `[${r.ranked[1].ref}] ${JSON.stringify(r.ranked[1].name)} ${pct(r.ranked[1].p)}` : "none"}.`);
         }
         const { g, asked, refuse: guardSays, calibrated: gCal } = await timed("guard", () => maybeGuard(top, target, snap.url));
         if (guardSays) {
           logAction({ tab_url: snap.url, tool: "find", value: target, ok: true, element_count: r.candidates, detail: { ...detail, guard: g, guardCalibrated: gCal, outcome: "refused:guard" } });
           return ok(`${header}\nRefusing to click [${top.ref}] ${top.role} ${JSON.stringify(top.name)}: it may be irreversible (guard ${pct(g)}${gCal ? "" : ", uncalibrated: only a clear no passes"}). Click it explicitly with browser_click if intended.\n${formatShortlist(r.ranked)}${hrefLine}`);
         }
-        const c = await timed("act", () => settledClick(ctl, top.ref));
+        let c: any;
+        try {
+          c = await timed("act", () => settledClick(ctl, top.ref, 1500, p.confirm === true));
+        } catch (e: any) {
+          const msg = String(e?.message ?? e);
+          if (PAGE_GUARD_RE.test(msg)) {
+            logAction({ tab_url: snap.url, tool: "find", ref: top.ref, value: target, ok: true, element_count: r.candidates, detail: { ...detail, guard: asked ? g : "page", outcome: "refused:guard" } });
+            return ok(`${header}\nRefusing to click [${top.ref}] ${top.role} ${JSON.stringify(top.name)}: ${msg}\n${formatShortlist(r.ranked)}${hrefLine}`);
+          }
+          throw e;
+        }
         logAction({ tab_url: snap.url, tool: "find", ref: top.ref, value: target, ok: true, element_count: r.candidates, detail: { ...detail, guard: asked ? g : "skipped", outcome: "clicked", settled: c?.settled } });
         return ok(`${header}\nClicked [${top.ref}] ${top.role} ${JSON.stringify(top.name)} (${pct(top.p)}${asked ? `, guard ${pct(g)}` : ""}).${fmtSettle(c)}${deadClickHint(c)}${noteUrl(ctl, c?.url)}\nRunner-ups: ${r.ranked.slice(1, 3).map((x) => `[${x.ref}] ${JSON.stringify(x.name)} ${pct(x.p)}`).join(", ") || "none"}. browser_find again for the next step.`);
       } catch (e: any) { logAction({ tool: "find", value: targets.join(" | "), ok: false, error: e.message, detail: { ms } }); return fail(e.message); }
@@ -1798,6 +1855,8 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
         prevTree: string | null;
         prevUrl: string | null;
       } | null = null;
+      let embeddedFinalSnapError: string | null = null;
+      const DO_INLINE_SNAP_OPS = new Set(["click", "select", "press", "navigate", "wait_for", "fill", "upload"]);
       for (let i = 0; i < steps.length; i++) {
         if (ctx?.isCancelled?.()) { cancelled = true; break; }
         const st = steps[i];
@@ -1922,23 +1981,18 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
               ctx?.progress?.(span.stepIdx + 1, steps.length, span.isFillForm ? `fillForm (${span.count} fields)` : span.labels[0]);
             }
             if (stoppedAt != null) break;
-            if (
-              isTrailingBatch &&
-              !hadBatchErr &&
-              nextI === end - 1 &&
-              batchSnapMode &&
-              batchSnapOpts &&
-              r?.snapshot &&
-              typeof r.snapshot === "object" &&
-              typeof r.snapshot.tree === "string"
-            ) {
-              embeddedFinalSnap = {
-                sn: r.snapshot,
-                mode: batchSnapMode,
-                snapOpts: batchSnapOpts,
-                prevTree: prevBatchTree,
-                prevUrl: prevBatchUrl,
-              };
+            if (isTrailingBatch && !hadBatchErr && nextI === end - 1 && batchSnapMode && batchSnapOpts) {
+              if (r?.snapshot && typeof r.snapshot === "object" && typeof r.snapshot.tree === "string") {
+                embeddedFinalSnap = {
+                  sn: r.snapshot,
+                  mode: batchSnapMode,
+                  snapOpts: batchSnapOpts,
+                  prevTree: prevBatchTree,
+                  prevUrl: prevBatchUrl,
+                };
+              } else if (typeof r?.snapshotError === "string" && r.snapshotError.length > 0) {
+                embeddedFinalSnapError = r.snapshotError;
+              }
             }
             i = nextI;
             continue;
@@ -1998,7 +2052,15 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
           safeLabel = "pursue";
         } else if (typeof st?.wait === "number") {
           ctx?.progress?.(i + 1, steps.length, `wait ${st.wait} ms`);
-          await Bun.sleep(Math.min(Math.max(st.wait, 0), 5000));
+          const waitReqId = ctx?.reqId ?? reqContext.getStore();
+          const deadline = performance.now() + Math.min(Math.max(st.wait, 0), 5000);
+          while (performance.now() < deadline) {
+            if (ctx?.isCancelled?.() || isCancelled(ctl, waitReqId)) { cancelled = true; break; }
+            const rem = deadline - performance.now();
+            if (rem <= 0) break;
+            await Bun.sleep(Math.min(50, rem));
+          }
+          if (cancelled || ctx?.isCancelled?.() || isCancelled(ctl, waitReqId)) { cancelled = true; break; }
           lines.push(`${i + 1}. wait ${st.wait} ms`);
           logLines.push(`${i + 1}. wait ${st.wait} ms`);
           continue;
@@ -2007,7 +2069,24 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
         }
         ctx?.progress?.(i + 1, steps.length, label);
         const ts = performance.now();
-        const r = await execRouted(ctl, op, params, ctx ? { reqId: ctx.reqId, isCancelled: ctx.isCancelled } : undefined);
+        let stepCapture: DeferredSnapshotCapture | undefined;
+        let stepParams = params;
+        if (i === steps.length - 1 && explicitFinal !== "none" && DO_INLINE_SNAP_OPS.has(op)) {
+          const stepSnapMode: "diff" | "interactive" | "full" =
+            explicitFinal ?? (op === "navigate" ? "interactive" : (ctl.lastSnap && ctl.lastSnap.url && ctl.lastSnap.url === (ctl.lastUrl ?? lastUrl) ? "diff" : "interactive"));
+          const stepSnapOpts = buildSnapshotOpts(ctl, stepSnapMode)!;
+          stepCapture = {
+            mode: stepSnapMode,
+            snapOpts: stepSnapOpts,
+            prevTree: ctl.lastSnap?.tree ?? null,
+            prevUrl: ctl.lastUrl,
+          };
+          stepParams = { ...params, snapshot: stepSnapMode };
+        }
+        const stepCtx: OpContext | undefined = (ctx || stepCapture)
+          ? { reqId: ctx?.reqId, isCancelled: ctx?.isCancelled, captureSnapshot: stepCapture }
+          : undefined;
+        const r = await execRouted(ctl, op, stepParams, stepCtx);
         if (ctx?.isCancelled?.()) { cancelled = true; break; }
         const ms = Math.round(performance.now() - ts);
         const first = op === "read"
@@ -2021,6 +2100,19 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
         lines.push(`${i + 1}. ${label} — ${first} (${ms} ms)`);
         logLines.push(`${i + 1}. ${safeLabel} — ${bad ? "error" : op === "read" ? "[redacted]" : "ok"} (${ms} ms)`);
         if (bad && !p.continue) { stoppedAt = i + 1; lines.push(`   ↳ stopped here; full reply:\n${r.text.split("\n").map((l) => "     " + l).join("\n")}`); break; }
+        if (!bad && stepCapture) {
+          if (stepCapture.sn) {
+            embeddedFinalSnap = {
+              sn: stepCapture.sn,
+              mode: stepCapture.mode,
+              snapOpts: stepCapture.snapOpts,
+              prevTree: stepCapture.prevTree,
+              prevUrl: stepCapture.prevUrl,
+            };
+          } else if (stepCapture.snapshotError) {
+            embeddedFinalSnapError = stepCapture.snapshotError;
+          }
+        }
       }
       if (cancelled) {
         const total = Math.round(performance.now() - t0);
@@ -2040,6 +2132,8 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
             tail = mode === "diff"
               ? diffTrees(prevTree, String(sn.tree ?? ""), urlChanged)
               : `\n\nFinal page (${mode === "interactive" ? "interactive only" : "full"}, ${sn.count} refs):\n${sn.tree}`;
+          } else if (embeddedFinalSnapError) {
+            tail = `\n(Snapshot unavailable: ${embeddedFinalSnapError})`;
           } else {
             const snapOpts = buildSnapshotOpts(ctl, finalSnapMode)!;
             const prevTree = ctl.lastSnap?.tree ?? null;
@@ -2060,6 +2154,9 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
     }
     case "memos": {
       // Inspect / forget the Jev-bypass memos. clear: true (all) or a host string.
+      if (siteLockOn(ctl) && !ctl.site) {
+        return fail(NEED_SITE_MSG);
+      }
       const lockedSite = siteLockOn(ctl) && ctl.site ? ctl.site : null;
       if (p.clear) {
         if (lockedSite) {
@@ -2151,7 +2248,15 @@ async function execOne(ctl: Controller, op: string, p: any, ctx?: OpContext): Pr
           if (!clickedOn.has(snap.url)) clickedOn.set(snap.url, new Set());
           clickedOn.get(snap.url)!.add(candKey(top));
           hops.push(`clicked ${top.role} ${JSON.stringify(top.name)} on ${snap.title || snap.url}`);
-          lastClick = await settledClick(ctl, top.ref);
+          try {
+            lastClick = await settledClick(ctl, top.ref, 1500, p.confirm === true);
+          } catch (e: any) {
+            const msg = String(e?.message ?? e);
+            if (PAGE_GUARD_RE.test(msg)) {
+              return done(`Refusing to click [${top.ref}] ${top.role} ${JSON.stringify(top.name)}: ${msg}`, snap.url, snap.tabId);
+            }
+            throw e;
+          }
           settleMs += lastClick?.settled?.settledMs ?? 0;
           trail.push(`[${top.ref}] ${top.role} ${JSON.stringify(top.name)} (${pct(top.p)}, conf ${r.confidence.toFixed(2)}${asked ? `, guard ${pct(g)}` : ""}, willReach ${pct(r.willReach ?? 0)}) @ ${snap.url}${fmtSettle(lastClick)}`);
           // Speculative: Jev already judged that this click lands on the goal → skip the confirming snapshot+Jev round trip.

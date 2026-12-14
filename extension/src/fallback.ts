@@ -21,7 +21,7 @@
 // and these are reached for when an action visibly failed.
 import { createDialogs, relay, type DialogPolicy, type PolicyState } from "./dialogs";
 import {
-  accessibleName, pointerName, hasPointer, refreshPointerRules, roleOf, assignRef, docEpoch, clean,
+  accessibleName, pointerName, hasPointer, refreshPointerRules, roleOf, assignRef, pruneRefs, docEpoch, clean,
   isSensitiveField, REAL_CONTROL_SEL,
 } from "./snapshot";
 
@@ -147,6 +147,7 @@ export function scan(doc: Document, opts: { root?: Element; step?: number; limit
   }
   rows.sort((a, b) => (Math.abs(a.top - b.top) < 4 ? a.left - b.left : a.top - b.top));
   const kept = rows.slice(0, limit);
+  pruneRefs(doc);
   const tree = kept.map((k) => `[${assignRef(k.el)}] ${k.line}`).join("\n");
   return {
     url: win.location.href,

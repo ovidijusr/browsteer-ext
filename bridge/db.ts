@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -16,6 +16,7 @@ const DB_DIR = process.env.BROWSTEER_DB_DIR || join(homedir(), ".browsteer");
 mkdirSync(DB_DIR, { recursive: true, mode: 0o700 });
 const DB_PATH = join(DB_DIR, "browsteer.db");
 const db = new Database(DB_PATH, { create: true });
+try { chmodSync(DB_PATH, 0o600); } catch {}
 db.exec("PRAGMA journal_mode = WAL;");
 db.exec(`
   CREATE TABLE IF NOT EXISTS actions (

@@ -9,7 +9,7 @@
 import { ext } from "./ext";
 import {
   snapshot, collectLinks, formReport, getRef, docEpoch, clean, isVisible,
-  absoluteHref, accessibleName, roleOf, isSensitiveField, type Filter,
+  absoluteHref, accessibleName, roleOf, isSensitiveField, checkRefIdentity, type Filter,
 } from "./snapshot";
 import { guardClick, guardPress } from "./guard";
 import {
@@ -61,6 +61,15 @@ function resolve(ref: number): Element {
   const el = getRef(ref);
   if (!el || !el.isConnected) {
     throw new Error(`No live element for ref ${ref}. The page changed — call browser_snapshot again.`);
+  }
+  return el;
+}
+
+function resolveForAction(ref: number): Element {
+  const el = resolve(ref);
+  const drift = checkRefIdentity(ref, el);
+  if (drift) {
+    throw new Error(`${drift}. The page changed — call browser_snapshot again.`);
   }
   return el;
 }
@@ -140,6 +149,10 @@ function isDisabledEl(el: Element): boolean {
   return (el as any).disabled === true || el.getAttribute("aria-disabled") === "true";
 }
 
+function isReadOnlyEl(el: Element): boolean {
+  return (el as any).readOnly === true || el.getAttribute("aria-readonly") === "true";
+}
+
 function checkedStateOf(el: Element): boolean | undefined {
   if (el instanceof HTMLInputElement) return el.checked;
   if (el instanceof HTMLLabelElement && el.control instanceof HTMLInputElement) return el.control.checked;
@@ -147,7 +160,7 @@ function checkedStateOf(el: Element): boolean | undefined {
 }
 
 function doClick(ref: number, confirm = false, watchSettle = false, settleMs?: number) {
-  const el = resolve(ref) as HTMLElement;
+  const el = resolveForAction(ref) as HTMLElement;
   if (isDisabledEl(el)) throw new Error("Element is disabled");
   guardClick(el, confirm);
   el.scrollIntoView({ block: "center" });
@@ -191,35 +204,25 @@ function doClickAt(x: number, y: number, confirm = false, watchSettle = false, s
 }
 
 function doFill(ref: number, value: string) {
-  const ref0 = resolve(ref);
+  const ref0 = resolveForAction(ref);
   if (ref0 instanceof HTMLSelectElement) {
-    doSelect(ref, value);
-    return { url: location.href, el: about(ref0) };
+    if (isDisabledEl(ref0) || isReadOnlyEl(ref0)) throw new Error("Element is disabled or read-only");
+    const r = doSelect(ref, value);
+    const sensitive = isSensitiveField(ref0);
+    return { url: location.href, el: about(ref0), sensitive, value: sensitive ? "[redacted]" : r.selected };
   }
   // A custom-element host (<gds-input>, <my-field>) is not the field; the input inside it is.
   const el = editableIn(ref0) as HTMLElement;
-  if (el instanceof HTMLSelectElement) {
-    const want = value.trim().toLowerCase();
-    const opts = Array.from(el.options);
-    const match =
-      opts.find((o) => o.text.trim().toLowerCase() === want || o.value.toLowerCase() === want) ??
-      opts.find((o) => o.text.trim().toLowerCase().includes(want) || o.value.toLowerCase().includes(want));
-    if (!match) {
-      const list = opts.map((o) => o.text.trim()).filter(Boolean).slice(0, 40).join(", ");
-      throw new Error(`No option matching "${value}" in select [${ref}]. Options: ${list}`);
-    }
-    el.focus();
-    el.value = match.value;
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-    return { url: location.href, el: about(ref0) };
+  if (isDisabledEl(ref0) || isDisabledEl(el) || isReadOnlyEl(ref0) || isReadOnlyEl(el)) {
+    throw new Error("Element is disabled or read-only");
   }
+  const sensitive = isSensitiveField(ref0) || isSensitiveField(el);
   if (el.isContentEditable) {
     el.focus();
     el.textContent = value;
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
-    return { url: location.href, el: about(ref0) };
+    return { url: location.href, el: about(ref0), sensitive, value: sensitive ? "[redacted]" : value };
   }
   el.focus();
   // Use the native value setter so React/Vue/etc. detect the change.
@@ -229,14 +232,14 @@ function doFill(ref: number, value: string) {
   else (el as HTMLInputElement).value = value;
   el.dispatchEvent(new Event("input", { bubbles: true }));
   el.dispatchEvent(new Event("change", { bubbles: true }));
-  return { url: location.href, el: about(ref0) };
+  return { url: location.href, el: about(ref0), sensitive, value: sensitive ? "[redacted]" : value };
 }
 
 // ── Upload ───────────────────────────────────────────────────────────────────
 // The bridge sends the bytes (from its upload folder only); this puts them in the
 // page's file field, or drops them on a drop area, as if the person had chosen them.
 function doUpload(ref: number, files: { name: string; type: string; b64: string }[]) {
-  const el = resolve(ref) as Element;
+  const el = resolveForAction(ref) as Element;
   const dt = new DataTransfer();
   for (const f of files) {
     const bin = atob(f.b64);
@@ -280,10 +283,11 @@ function fileInputFor(el: Element): HTMLInputElement | null {
 }
 
 function doSelect(ref: number, value: string, watchSettle = false, settleMs?: number) {
-  const el = resolve(ref);
+  const el = resolveForAction(ref);
   if (!(el instanceof HTMLSelectElement)) {
     throw new Error(`ref ${ref} is not a <select> (it's ${el.tagName.toLowerCase()}). Use browser_fill for text inputs or browser_click for custom dropdowns.`);
   }
+  if (isDisabledEl(el)) throw new Error("Element is disabled");
   const want = value.trim().toLowerCase();
   const opts = Array.from(el.options);
   // match by visible label or by value: exact first, then contains
@@ -547,7 +551,7 @@ function keyCodeFor(key: string): string {
   return KEYS[key] ?? key;
 }
 function doPress(key: string, ref?: number, confirm = false, watchSettle = false, settleMs?: number) {
-  const el = ((ref != null ? resolve(ref) : document.activeElement) as HTMLElement) ?? document.body;
+  const el = ((ref != null ? resolveForAction(ref) : document.activeElement) as HTMLElement) ?? document.body;
   // Enter and Space activate things: the focused control, or the form the field is in.
   guardPress(el, key, confirm);
   if (watchSettle && settleMs !== 0) armSettleObserver(settleMs ?? 2000, true);
@@ -556,13 +560,27 @@ function doPress(key: string, ref?: number, confirm = false, watchSettle = false
   const keyCode =
     key === "Enter" ? 13 : key === "Tab" ? 9 : key === "Escape" ? 27 :
     key === "ArrowUp" ? 38 : key === "ArrowDown" ? 40 : key === "ArrowLeft" ? 37 : key === "ArrowRight" ? 39 :
-    key === "Backspace" ? 8 : key === " " ? 32 : key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0;
-  const init: KeyboardEventInit = { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true } as any;
+    key === "Backspace" ? 8 : (key === " " || key === "Space") ? 32 : key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0;
+  const init: KeyboardEventInit = { key: key === "Space" ? " " : key, code, keyCode, which: keyCode, bubbles: true, cancelable: true } as any;
   const downEv = new KeyboardEvent("keydown", init);
   el.dispatchEvent(downEv);
-  if (key.length === 1) el.dispatchEvent(new KeyboardEvent("keypress", init));
-  if (key === "Enter" && el instanceof HTMLInputElement && el.form && !downEv.defaultPrevented) {
+  let pressPrevented = false;
+  if (key.length === 1 || key === "Space") {
+    const pressEv = new KeyboardEvent("keypress", init);
+    el.dispatchEvent(pressEv);
+    pressPrevented = pressEv.defaultPrevented;
+  }
+  const prevented = downEv.defaultPrevented || pressPrevented;
+  if (key === "Enter" && el instanceof HTMLInputElement && el.form && !prevented) {
     (el.form as any).requestSubmit?.();
+  } else if (
+    (key === "Enter" || key === " " || key === "Space") &&
+    !prevented &&
+    !isDisabledEl(el) &&
+    el.matches('button, a[href], [role="button"]')
+  ) {
+    guardClick(el, confirm, "browser_press({ key, ref, confirm: true })");
+    el.click();
   }
   el.dispatchEvent(new KeyboardEvent("keyup", init));
   return { url: location.href, pressed: key };
@@ -990,7 +1008,7 @@ function runBatchStep(step: BatchStep, op: string): BatchStepResult {
       return { ok: true, op, summary: `filled [${step.ref}]`, el: r.el };
     }
     case "type": {
-      const el = resolve(step.ref!);
+      const el = resolveForAction(step.ref!);
       const r = typeInto(el, String(step.value ?? ""), { commit: !!step.commit });
       return {
         ok: true,
@@ -1115,7 +1133,7 @@ function handleOp(op: string, params: any): unknown {
       const root = params?.ref != null ? (resolve(params.ref) as Element) : undefined;
       return scan(document, { root, step: params?.step, limit: params?.limit });
     }
-    case "type": { const el = resolve(params.ref); return { url: location.href, el: about(el), ...typeInto(el, String(params.value ?? ""), { commit: !!params.commit }) }; }
+    case "type": { const el = resolveForAction(params.ref); return { url: location.href, el: about(el), ...typeInto(el, String(params.value ?? ""), { commit: !!params.commit }) }; }
     case "dialogs": return { url: location.href, policy: setDialogPolicy({ confirm: params?.confirm, prompt: params?.prompt }), seen: drainDialogs() };
     case "pulse": return pulse();
     case "armSettle": armSettleObserver(params?.maxWaitMs ?? params?.settleMs ?? 2000, params?.emitPing !== false); return { armed: true };

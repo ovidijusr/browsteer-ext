@@ -593,3 +593,24 @@ describe("findMany multi-batch tournament safety", () => {
     expect(r1.ranked).toEqual([]);
   });
 });
+
+describe("Round 5 buildState & trimState polish", () => {
+  test("buildState keeps an enabled button even when an earlier disabled twin has the same label", () => {
+    const tree = `URL: https://example.test/form
+  [1] button "Submit" *disabled
+  [2] button "Submit"
+  [3] button "Submit"`;
+    const { tree: out, cands, deduped } = buildState({ url: "https://example.test/form", tree });
+    expect(cands.map((c) => c.ref)).toEqual([1, 2]);
+    expect(deduped).toBe(1); // [3] deduped against [2], but [2] NOT dropped against disabled [1]!
+    expect(out).toContain('[1] button "Submit" *disabled');
+    expect(out).toContain('[2] button "Submit"');
+  });
+
+  test("trimState does not clip 1 character when a single truncated line has no newline", () => {
+    const oneLine = '[1] button "' + "a".repeat(200) + '"';
+    const trimmed = trimState(oneLine, 50);
+    expect(trimmed).toBe(oneLine.slice(0, 50));
+    expect(trimmed.length).toBe(50);
+  });
+});

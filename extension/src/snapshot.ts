@@ -37,6 +37,7 @@ function makeEpoch(): string {
 interface DocRefState {
   epoch: string;
   next: number;
+  nextPruneAt: number;
   elToRef: WeakMap<Element, number>;
   refToEl: Map<number, RefSlot>;
   refMeta: Map<number, { role: string; name: string }>;
@@ -58,8 +59,8 @@ function setActiveDoc(doc: Document): void {
   }
 }
 
-function pruneRefs(state: DocRefState): void {
-  if (state.refToEl.size > 5000) {
+function pruneRefsState(state: DocRefState): void {
+  if (state.refToEl.size > state.nextPruneAt) {
     for (const [id, slot] of state.refToEl) {
       const el = unwrapRef(slot);
       if (!el || !el.isConnected) {
@@ -67,13 +68,20 @@ function pruneRefs(state: DocRefState): void {
         state.refMeta.delete(id);
       }
     }
+    state.nextPruneAt = Math.max(5000, state.refToEl.size + 1000);
   }
+}
+
+/** Prune detached entries from `doc`'s ref table when past the cooldown threshold. */
+export function pruneRefs(doc: Document): void {
+  const state = docRefs.get(doc);
+  if (state) pruneRefsState(state);
 }
 
 function ensureDocState(doc: Document): DocRefState {
   let state = docRefs.get(doc);
   if (!state) {
-    state = { epoch: makeEpoch(), next: 1, elToRef: new WeakMap(), refToEl: new Map(), refMeta: new Map() };
+    state = { epoch: makeEpoch(), next: 1, nextPruneAt: 5000, elToRef: new WeakMap(), refToEl: new Map(), refMeta: new Map() };
     docRefs.set(doc, state);
   }
   return state;
@@ -82,7 +90,7 @@ function ensureDocState(doc: Document): DocRefState {
 function refStateFor(doc: Document): DocRefState {
   const state = ensureDocState(doc);
   setActiveDoc(doc);
-  pruneRefs(state);
+  pruneRefsState(state);
   return state;
 }
 
@@ -158,7 +166,7 @@ export function checkRefIdentity(ref: number, el: Element, doc?: Document): stri
 
 // ── Roles ────────────────────────────────────────────────────────────────────
 const IMPLICIT_ROLE: Record<string, string> = {
-  A: "link", BUTTON: "button", SELECT: "combobox", TEXTAREA: "textbox",
+  BUTTON: "button", SELECT: "combobox", TEXTAREA: "textbox",
   NAV: "navigation", MAIN: "main", HEADER: "banner", FOOTER: "contentinfo",
   ASIDE: "complementary", FORM: "form", SECTION: "region", ARTICLE: "article",
   H1: "heading", H2: "heading", H3: "heading", H4: "heading", H5: "heading", H6: "heading",
@@ -178,6 +186,9 @@ export function roleOf(el: Element): string {
     if (t === "range") return "slider";
     if (t === "hidden") return "";
     return "textbox";
+  }
+  if (el.tagName === "A" || el.tagName === "AREA") {
+    return el.hasAttribute("href") ? "link" : "";
   }
   return IMPLICIT_ROLE[el.tagName] ?? "";
 }
@@ -326,9 +337,23 @@ function cssEscape(s: string): string {
 
 // ── State (compact) ──────────────────────────────────────────────────────────
 const SENSITIVE_AUTOCOMPLETE = /(?:^|\s)(?:cc-number|cc-csc|cc-exp(?:-(?:month|year))?|one-time-code|current-password|new-password)(?:\s|$)/i;
+const SENSITIVE_FIELD_ATTR = /(?:^|[_-])(?:cvv|cvc|card.?num(?:ber)?|cc.?num|iban|ssn|pass(?:word|wd)|pin.?code|otp)(?:$|[_-])/i;
+const NON_TEXT_INPUT_TYPES = /^(?:checkbox|radio|submit|button|reset|image|hidden|file)$/;
 
 export function isSensitiveField(el: Element): boolean {
-  if (el.tagName === "INPUT" && (el as HTMLInputElement).type === "password") return true;
+  if (el.tagName === "INPUT") {
+    const t = (el as HTMLInputElement).type;
+    if (t === "password") return true;
+    const ac = el.getAttribute("autocomplete");
+    if (ac && SENSITIVE_AUTOCOMPLETE.test(ac)) return true;
+    if (!NON_TEXT_INPUT_TYPES.test(t)) {
+      const name = el.getAttribute("name");
+      if (name && SENSITIVE_FIELD_ATTR.test(name)) return true;
+      const id = el.getAttribute("id");
+      if (id && SENSITIVE_FIELD_ATTR.test(id)) return true;
+    }
+    return false;
+  }
   const ac = el.getAttribute("autocomplete");
   return !!ac && SENSITIVE_AUTOCOMPLETE.test(ac);
 }
@@ -423,7 +448,7 @@ interface DocStyleSummary {
 }
 
 const sheetRuleCache = new WeakMap<CSSStyleSheet, SheetRuleCache>();
-const docHoverSels = new WeakMap<Document, string[]>();
+const docStyleCache = new WeakMap<Document, { key: string; sheets: CSSStyleSheet[]; summary: DocStyleSummary }>();
 
 /** Split a CSS selector list on top-level commas only (never inside `(...)`, `[...]`, or quotes). */
 function splitSelectorList(selectorText: string): string[] {
@@ -572,6 +597,34 @@ function parseSheetRules(sheet: CSSStyleSheet, validate: ((sel: string) => boole
 }
 
 function getDocStyles(doc: Document): DocStyleSummary {
+  const sheets: CSSStyleSheet[] = Array.from(doc.styleSheets ?? []) as CSSStyleSheet[];
+  const adopted = (doc as Document & { adoptedStyleSheets?: readonly CSSStyleSheet[] }).adoptedStyleSheets;
+  if (adopted?.length) {
+    for (const s of adopted) sheets.push(s);
+  }
+
+  let totalRules = 0;
+  const lens: number[] = new Array(sheets.length);
+  for (let i = 0; i < sheets.length; i++) {
+    try {
+      const len = sheets[i].cssRules?.length ?? 0;
+      lens[i] = len;
+      totalRules += len;
+    } catch {
+      lens[i] = -1;
+    }
+  }
+  const key = `${sheets.length}:${totalRules}:${lens.join(",")}`;
+  const cached = docStyleCache.get(doc);
+  if (
+    cached &&
+    cached.key === key &&
+    cached.sheets.length === sheets.length &&
+    cached.sheets.every((s, i) => s === sheets[i])
+  ) {
+    return cached.summary;
+  }
+
   const validate = makeSelectorValidator(doc);
   const hoverSels: string[] = [];
   const pointerSels: string[] = [];
@@ -580,12 +633,6 @@ function getDocStyles(doc: Document): DocStyleSummary {
   const visVisibleSels: string[] = [];
   const zeroSizeSels: string[] = [];
   let hasOpaqueSheet = false;
-
-  const sheets: CSSStyleSheet[] = Array.from(doc.styleSheets ?? []) as CSSStyleSheet[];
-  const adopted = (doc as Document & { adoptedStyleSheets?: readonly CSSStyleSheet[] }).adoptedStyleSheets;
-  if (adopted?.length) {
-    for (const s of adopted) sheets.push(s);
-  }
 
   for (const sheet of sheets) {
     const parsed = parseSheetRules(sheet, validate);
@@ -601,8 +648,7 @@ function getDocStyles(doc: Document): DocStyleSummary {
     if (parsed.zeroSizeSels.length) zeroSizeSels.push(...parsed.zeroSizeSels);
   }
 
-  docHoverSels.set(doc, hoverSels);
-  return {
+  const summary: DocStyleSummary = {
     hoverSels,
     hoverCombined: hoverSels.join(","),
     pointerSels,
@@ -617,6 +663,8 @@ function getDocStyles(doc: Document): DocStyleSummary {
     zeroSizeCombined: zeroSizeSels.join(","),
     hasOpaqueSheet,
   };
+  docStyleCache.set(doc, { key, sheets, summary });
+  return summary;
 }
 
 /** Re-read the `:hover { cursor: pointer }` rules for `doc` (snapshot and scan both call it). */
@@ -629,7 +677,7 @@ export function hasPointer(el: Element | null): boolean {
   if (cursorOf(el) === "pointer") return true;
   const doc = el.ownerDocument;
   if (!doc || el.getRootNode?.() !== doc) return false;
-  const sels = docHoverSels.get(doc) ?? getDocStyles(doc).hoverSels;
+  const sels = docStyleCache.get(doc)?.summary.hoverSels ?? getDocStyles(doc).hoverSels;
   return sels.some((sel) => safeMatches(el, sel));
 }
 
@@ -1254,6 +1302,17 @@ function renderedChildren(node: Node): ArrayLike<Node> {
   return node.childNodes;
 }
 
+function iframeHost(el: Element, baseHref: string): string {
+  const raw = clean(el.getAttribute("src"));
+  if (!raw || /^(?:about|javascript|data|blob):/i.test(raw)) return "";
+  try {
+    const u = new URL(raw, baseHref || undefined);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.hostname : "";
+  } catch {
+    return "";
+  }
+}
+
 function addQueryMatches(scope: ParentNode, selectors: string[], combined: string, into: Set<Element>): void {
   if (!selectors.length) return;
   try {
@@ -1443,6 +1502,7 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
     parentVisHidden: boolean,
     inShadow: boolean,
   ) => {
+    const parentIsSlot = (node as Element).tagName === "SLOT";
     const children = renderedChildren(node);
     for (let i = 0; i < children.length; i++) {
       if (walkTruncated) return;
@@ -1471,6 +1531,9 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
       if (useChrome && chromeSet.has(el)) { chromeDropped++; continue; }
       if (dropSet && dropSet.has(el)) { droppedSubtrees++; continue; }
 
+      // For nodes yielded by a <slot> (assigned or fallback), check the node's own
+      // root so nested shadow DOM <slot>s never falsely reset inShadow to false.
+      const elInShadow = parentIsSlot ? el.getRootNode?.() !== doc : inShadow;
       const isSlot = tag === "SLOT";
       const isDomLeaf = !isSlot && el.childElementCount === 0 && !el.shadowRoot;
       const role = roleOf(el);
@@ -1489,12 +1552,20 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
 
       if (!isSlot && win) {
         if (hasNativeCheckVisibility) {
-          const visAll = (el as any).checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
-          if (!visAll) {
+          const visible = (el as any).checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+          if (!visible) {
+            if (isDomLeaf) continue;
             // Distinguish subtree-hiding (display:none / opacity:0 / content-visibility:hidden)
-            // from inherited visibility:hidden / visibility:collapse (descendants may override).
-            const visSubtree = (el as any).checkVisibility({ checkOpacity: true });
-            if (!visSubtree) continue;
+            // from inherited visibility:hidden / visibility:collapse without calling checkVisibility twice.
+            const st = win.getComputedStyle(el);
+            if (
+              (st.visibility !== "hidden" && st.visibility !== "collapse") ||
+              st.display === "none" ||
+              st.opacity === "0" ||
+              (st as any).contentVisibility === "hidden"
+            ) {
+              continue;
+            }
             visHidden = true;
           }
           if (hoverSet.has(el)) {
@@ -1503,10 +1574,10 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
             elHasPointer = (el as HTMLElement).style?.cursor === "pointer";
           } else if (parentHasPointer) {
             elHasPointer =
-              canUsePointerIndex && !inShadow && nonPointerCursorSet.has(el)
+              canUsePointerIndex && !elInShadow && nonPointerCursorSet.has(el)
                 ? win.getComputedStyle(el).cursor === "pointer"
                 : true;
-          } else if (canUsePointerIndex && !inShadow) {
+          } else if (canUsePointerIndex && !elInShadow) {
             elHasPointer = pointerSet.has(el) ? win.getComputedStyle(el).cursor === "pointer" : false;
           } else if (
             !visHidden &&
@@ -1525,7 +1596,7 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
           let style: CSSStyleDeclaration | null = null;
           const needStyleForVis =
             !canUseStyleFastPath ||
-            inShadow ||
+            elInShadow ||
             hasInlineVis ||
             tag === "DIALOG" ||
             tag === "DETAILS" ||
@@ -1548,7 +1619,7 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
             elHasPointer = (el as HTMLElement).style?.cursor === "pointer";
           } else if (style !== null) {
             elHasPointer = style.cursor === "pointer";
-          } else if (canUseStyleFastPath && !inShadow) {
+          } else if (canUseStyleFastPath && !elInShadow) {
             if (pointerSet.has(el)) {
               elHasPointer = win.getComputedStyle(el).cursor === "pointer";
             } else if (parentHasPointer) {
@@ -1566,8 +1637,33 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
         // CSS visibility is inherited but descendants may override `visibility: visible`.
         if (el.childElementCount > 0 || el.shadowRoot) {
           if (el.shadowRoot) indexScope(el.shadowRoot, true);
-          walk(el, into, elHasPointer, childInsideRealControl, true, el.shadowRoot ? true : inShadow);
+          walk(el, into, elHasPointer, childInsideRealControl, true, el.shadowRoot ? true : elInShadow);
         }
+        continue;
+      }
+
+      if (tag === "IFRAME") {
+        if (isPresentation) continue;
+        if (layoutLive) {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 && r.height === 0) continue;
+          if (checkViewport && outsideViewport(r)) continue;
+        }
+        const title = clean(el.getAttribute("title") || el.getAttribute("aria-label") || "").slice(0, 120);
+        const host = iframeHost(el, baseHref);
+        const stateStr = host ? ` (${host})` : "";
+        into.children.push({
+          kind: "el",
+          role: "iframe",
+          name: title,
+          state: stateStr,
+          el,
+          interactive: false,
+          leafByName: true,
+          children: [],
+        });
+        walkEstChars += 6 + (title ? title.length + 3 : 0) + stateStr.length + 1;
+        if (walkEstChars > walkBudget) { walkTruncated = true; return; }
         continue;
       }
 
@@ -1605,7 +1701,7 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
           checkViewport ||
           shouldEmit ||
           !canUseStyleFastPath ||
-          inShadow ||
+          elInShadow ||
           !!inlineStyle ||
           zeroSizeSet.has(el);
         if (needRectCheck) {
@@ -1615,7 +1711,7 @@ export function snapshot(doc: Document, opts: SnapshotOpts = {}): SnapshotResult
         }
       }
 
-      const childInShadow = el.shadowRoot ? true : isSlot ? false : inShadow;
+      const childInShadow = el.shadowRoot ? true : elInShadow;
       if (el.shadowRoot) indexScope(el.shadowRoot, true);
 
       if (isPresentation) {

@@ -1162,3 +1162,98 @@ describe("R4-A: NAME_IS_CONTENT controls, perf/CSSOM safety, redaction, SVG clic
     }
   });
 });
+
+describe("R5-A: <a href> role, iframe markers, sensitive attr detection, nested shadow slots", () => {
+  test("<a id='anchor'> without href gets no ref while <a href='/x'> gets a link ref", () => {
+    const doc = docOf(
+      `<body><main>
+        <a id="anchor">Section Anchor</a>
+        <a id="real" href="/x">Real Link</a>
+      </main></body>`,
+      "https://example.com/page",
+    );
+    const full = snapshot(doc);
+    expect(full.tree).toContain('"Section Anchor"');
+    expect(full.tree).not.toMatch(/\[\d+\]\s+link\s+"Section Anchor"/);
+    expect(full.tree).toMatch(/\[\d+\]\s+link\s+"Real Link"/);
+    expect(full.count).toBe(1);
+
+    const interactive = snapshot(doc, { interactiveOnly: true });
+    expect(interactive.tree).not.toContain("Section Anchor");
+    expect(interactive.tree).toMatch(/\[\d+\]\s+link\s+"Real Link"/);
+    expect(interactive.count).toBe(1);
+  });
+
+  test("visible <iframe> emits a non-ref marker with title/aria-label and hostname only (no query string)", () => {
+    const doc = docOf(
+      `<body><main>
+        <iframe title="Secure card input" src="https://js.stripe.com/v3/elements?apiKey=pk_live_SECRET&session=xyz#frag"></iframe>
+        <iframe aria-label="Sign in with Google" src="https://accounts.google.com/gsi/iframe?client_id=999"></iframe>
+        <iframe hidden src="https://tracker.example/pixel?id=1"></iframe>
+        <button>Pay</button>
+      </main></body>`,
+      "https://shop.example/checkout",
+    );
+    const r = snapshot(doc);
+    expect(r.tree).toContain('iframe "Secure card input" (js.stripe.com)');
+    expect(r.tree).toContain('iframe "Sign in with Google" (accounts.google.com)');
+    expect(r.tree).not.toContain("pk_live_SECRET");
+    expect(r.tree).not.toContain("client_id=999");
+    expect(r.tree).not.toContain("tracker.example");
+    // Iframes are non-ref informational lines: only the Pay button gets a ref
+    expect(r.tree).not.toMatch(/\[\d+\]\s+iframe/);
+    expect(r.count).toBe(1);
+  });
+
+  test("isSensitiveField matches sensitive name/id patterns without false positives on benign fields", () => {
+    const doc = docOf(
+      `<body><form>
+        <input id="f1" name="cvv" value="789">
+        <input id="card_number" name="field_a" value="4242424242424242">
+        <input id="f3" name="user_iban" value="LT121000011101001000">
+        <input id="f4" name="pin_code" value="1234">
+        <input id="f5" name="login-otp" value="654321">
+        <input id="f6" name="shipping" value="Express">
+        <input id="f7" name="pin" value="Map pin">
+        <input id="f8" name="opinion" value="Great">
+        <input id="show_password" type="checkbox" checked>
+      </form></body>`,
+      "https://shop.example/pay",
+    );
+    for (const id of ["f1", "card_number", "f3", "f4", "f5"]) {
+      expect(isSensitiveField(doc.getElementById(id)!)).toBe(true);
+    }
+    for (const id of ["f6", "f7", "f8", "show_password"]) {
+      expect(isSensitiveField(doc.getElementById(id)!)).toBe(false);
+    }
+
+    const r = snapshot(doc);
+    for (const secret of ["789", "4242424242424242", "LT121000011101001000", "1234", "654321"]) {
+      expect(r.tree).not.toContain(secret);
+    }
+    expect(r.tree).toContain("Express");
+    expect(r.tree).toContain("Map pin");
+    expect(r.tree).toContain("Great");
+  });
+
+  test("nested shadow DOM <slot> preserves inShadow so doc-level hover/style fast-path does not misclassify slotted shadow nodes", () => {
+    const doc = docOf(
+      `<body>
+        <style>.shadow-hover:hover { cursor: pointer }</style>
+        <outer-comp></outer-comp>
+      </body>`,
+      "https://app.example/nested-slot",
+    );
+    const outer = doc.querySelector("outer-comp")!;
+    const outerSR = outer.attachShadow({ mode: "open" });
+    outerSR.innerHTML = `<style>.hidden-in-outer { display: none }</style><inner-comp><div class="shadow-hover">SlottedShadow</div><button class="hidden-in-outer">SecretBtn</button><button>VisibleShadowBtn</button></inner-comp>`;
+    const inner = outerSR.querySelector("inner-comp")!;
+    const innerSR = inner.attachShadow({ mode: "open" });
+    innerSR.innerHTML = `<slot></slot>`;
+
+    const r = snapshot(doc, { interactiveOnly: true });
+    expect(r.tree).toContain('button "VisibleShadowBtn"');
+    expect(r.tree).not.toContain("SecretBtn");
+    expect(r.tree).not.toContain('clickable "SlottedShadow"');
+  });
+});

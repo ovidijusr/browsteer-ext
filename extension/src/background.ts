@@ -184,7 +184,12 @@ type TabReadyEvent = { kind: "contentReady" | "loading" | "complete" | "removed"
 const readyWaiters = new Map<number, Set<(ev: TabReadyEvent) => void>>();
 const mutationWaiters = new Map<number, Set<() => void>>();
 
-const SENSITIVE_QUERY_KEY_RE = /^(?:.*[_-])?(?:token|code|key|secret|password|auth|session|jwt|access_token)$/i;
+const SENSITIVE_QUERY_KEY_RE = /(?:^|[_-])(?:token|code|key|secret|pass(?:word|wd)?|auth|session(?:[_-]?id)?|jwt|signature|sig|credential|bearer|nonce|otp)$/i;
+const SENSITIVE_QUERY_KEY_CAMEL_RE = /(?<=[a-zA-Z0-9])(?:Token|Code|Key|Secret|Pass(?:word|wd)?|Auth|Session(?:Id|ID)?|Jwt|JWT|Signature|Sig|Credential|Bearer|Nonce|Otp)$/;
+const SENSITIVE_QUERY_KEY_CONCAT_RE = /^(?:apikey|accesstoken|idtoken|refreshtoken|sessionid|csrftoken|clientsecret|authtoken|authcode|secretkey|privatekey|accesskey|x-amz-signature|x-amz-security-token|x-amz-credential)$/i;
+function isSensitiveQueryKey(k: string): boolean {
+  return SENSITIVE_QUERY_KEY_RE.test(k) || SENSITIVE_QUERY_KEY_CAMEL_RE.test(k) || SENSITIVE_QUERY_KEY_CONCAT_RE.test(k);
+}
 function sanitizeReqUrl(raw: string): string {
   try {
     const u = new URL(raw);
@@ -195,7 +200,7 @@ function sanitizeReqUrl(raw: string): string {
       const parts: string[] = [];
       let changed = false;
       for (const [k, v] of u.searchParams.entries()) {
-        if (SENSITIVE_QUERY_KEY_RE.test(k)) {
+        if (isSensitiveQueryKey(k)) {
           parts.push(`${encodeURIComponent(k)}=[redacted]`);
           changed = true;
         } else {
@@ -1450,7 +1455,12 @@ function connect() {
                   ext.tabs.sendMessage(tabId, {
                     op: "waitFor",
                     params: { ...p, ...(probeId ? { _reqId: probeId } : {}), expectHost: hostOf(info.url), timeoutMs: 150 },
-                  }).then((r: any) => { if (r?.ok) ok(r); }).catch(() => {});
+                  }).then((r: any) => {
+                    if (r?.ok && !settled) {
+                      if (reqId) ext.tabs.sendMessage(tabId, { op: "cancel", cancelId: reqId }).catch(() => {});
+                      ok(r);
+                    }
+                  }).catch(() => {});
                 };
                 signal.addEventListener("abort", onAbort, { once: true });
                 ext.tabs.onUpdated.addListener(onUpd);
@@ -1544,6 +1554,7 @@ function connect() {
         }
         return relay(req.params);
       };
+      const relayStart = Date.now();
       try {
         if (wantSettle) settleTracker = startSettleTracker(tabId, tabUrl, settleMaxMs, signal);
         resp = await runRelay();
@@ -1558,8 +1569,15 @@ function connect() {
           const urlChanged = Boolean(freshTab?.url && freshTab.url !== tabUrl);
           const disposition = disconnectDisposition(req.op);
           if (disposition === "retry" && IDEMPOTENT_CONTENT_OPS.has(req.op)) {
-            if (loading) {
-              await waitTabReady(tabId, 5000, signal, freshTab?.url);
+            if (loading || urlChanged) {
+              if (loading) {
+                const readyP = waitTabReady(tabId, 5000, signal, freshTab?.url);
+                const cur = await ext.tabs.get(tabId).catch(() => null);
+                if (cur?.status === "complete" && cur.url && cur.url !== "about:blank") {
+                  markTabReady(tabId, cur.url);
+                }
+                await readyP;
+              }
               try { tabUrl = (await ext.tabs.get(tabId)).url ?? tabUrl; } catch {}
               gate(hostOf(tabUrl));
               sameSession(tabUrl, "this tab");
@@ -1584,7 +1602,25 @@ function connect() {
               }
               const settledTab = await ext.tabs.get(tabId).catch(() => freshTab);
               const finalUrl = settledTab?.url || tabUrl;
-              resp = { ok: true, result: { ok: true, navigated: true, url: finalUrl, tabId } };
+              const navUrlChanged = urlChanged || finalUrl !== tabUrl;
+              const settledMs = Date.now() - relayStart;
+              resp = {
+                ok: true,
+                result: {
+                  ok: true,
+                  navigated: true,
+                  url: finalUrl,
+                  urlChanged: navUrlChanged,
+                  tabId,
+                  pulse: { unloading: true, navCount: 1, url: finalUrl },
+                  settled: {
+                    settledMs,
+                    urlChanged: navUrlChanged,
+                    unloading: true,
+                    reacted: true,
+                  },
+                },
+              };
             } else {
               throw new Error(await unreachableTab(tabId, e));
             }

@@ -1600,6 +1600,8 @@ describe("Round 2 hardening & Phase 2", () => {
     try {
       await call("pair", { key: KEY_R2A });
       await call("pair", { key: KEY_R2B });
+      // Establish session site lock first so compare can run both non-YOLO browsers in parallel.
+      expect((await call("snapshot", {})).ok).toBe(true);
       const t0 = performance.now();
       const r = await call("compare", {});
       const elapsed = performance.now() - t0;
@@ -2057,11 +2059,18 @@ describe("Round 4 correctness, security & token efficiency", () => {
   });
 
   test("browser_memos and browser_*_filter are site-locked when siteLock is active", async () => {
-    // Seed DB with memos and filters across two sites directly via sqlite
+    // Seed DB with memos and a pre-existing filter across two sites directly via sqlite
     const db = new Database(join(DB_DIR, "browsteer.db"));
     const now = Date.now();
     db.prepare(`INSERT OR REPLACE INTO memos (host, target, role, name, hits, created_at, last_hit) VALUES (?, ?, ?, ?, 3, ?, ?)`).run("app.a.example", "checkout", "button", "Checkout", now, now);
     db.prepare(`INSERT OR REPLACE INTO memos (host, target, role, name, hits, created_at, last_hit) VALUES (?, ?, ?, ?, 5, ?, ?)`).run("bank.other.test", "transfer", "button", "Transfer", now, now);
+    db.prepare(`INSERT OR REPLACE INTO filters (name, match, filter_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`).run(
+      "other-site-filter",
+      "bank.other.test/*",
+      JSON.stringify({ name: "other-site-filter", match: "bank.other.test/*", drop: [".ad"], version: 1 }),
+      now,
+      now,
+    );
     db.close();
 
     const b = asExtension();
@@ -2075,9 +2084,16 @@ describe("Round 4 correctness, security & token efficiency", () => {
     await Bun.sleep(50);
     const { c, call } = await openCtl();
     try {
-      // Before locking to a.example, create a filter for bank.other.test (simulating pre-existing filter)
-      const seedFilter = await call("save_filter", { name: "other-site-filter", match: "bank.other.test/*", drop: [".ad"] });
-      expect(seedFilter.ok).toBe(true);
+      // Before establishing a session site, site-locked memos & filter ops must refuse cross-site access
+      for (const pre of [
+        await call("memos", {}),
+        await call("list_filters", {}),
+        await call("save_filter", { name: "pre-filter", match: "bank.other.test/*", drop: [".ad"] }),
+        await call("delete_filter", { name: "other-site-filter" }),
+      ]) {
+        expect(pre.ok).toBe(false);
+        expect(pre.text).toContain("Site lock is active; visit or snapshot a page first");
+      }
 
       await call("pair", { key: KEY_R4A });
       // Lock session to a.example
@@ -2411,6 +2427,233 @@ describe("Round 4 correctness, security & token efficiency", () => {
       expect(fRes.ok).toBe(true);
       expect(seen).not.toContain("href");
       expect(seen).toContain("click");
+    } finally { c.close(); b.close(); await Bun.sleep(40); }
+  });
+});
+
+describe("Round 5 final polish", () => {
+  const KEY_R5A = "bst-r501-aaaa-1111";
+
+  async function openCtl() {
+    const c = new WebSocket(wsUrl());
+    const waits = new Map<string, (m: any) => void>();
+    let n = 0;
+    await waitOpen(c);
+    c.onmessage = (ev) => {
+      const m = JSON.parse(String(ev.data));
+      if (m.id && m.type !== "progress") { waits.get(m.id)?.(m); waits.delete(m.id); }
+    };
+    c.send(JSON.stringify({ type: "hello", role: "control", token: token() }));
+    await Bun.sleep(50);
+    const call = (op: string, params: Record<string, unknown> = {}, customId?: string) =>
+      new Promise<{ id: string; ok: boolean; text: string }>((res) => {
+        const id = customId ?? `r5-${++n}`;
+        waits.set(id, res);
+        c.send(JSON.stringify({ id, op, params }));
+      });
+    return { c, call };
+  }
+
+  test("inlineSnapshot short-circuits on r.snapshotError without a 2nd snapshot RPC", async () => {
+    const seen: { op: string; params: any }[] = [];
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      seen.push({ op: req.op, params: req.params });
+      if (req.op === "click") {
+        b.send(JSON.stringify({
+          id: req.id, ok: true,
+          result: {
+            url: "https://a.example/next", tabId: 40,
+            settled: { settledMs: 12, urlChanged: true, unloading: false, reacted: true },
+            snapshotError: "Tab landed on blocked site",
+          },
+        }));
+        return;
+      }
+      b.send(JSON.stringify({ id: req.id, ok: true, result: { ...snapResult("https://a.example/", 40), epoch: "ep-500" } }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R5A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R5A });
+      await call("snapshot", {});
+      seen.length = 0;
+      const r = await call("click", { ref: 1, snapshot: "interactive" });
+      expect(r.ok).toBe(true);
+      expect(seen.map((o) => o.op)).toEqual(["click"]);
+      expect(r.text).toContain("(Snapshot unavailable: Tab landed on blocked site)");
+    } finally { c.close(); b.close(); await Bun.sleep(40); }
+  });
+
+  test("find(act:'click') passes confirm:false and turns guard.ts refusal cleanly into refusal; find(act:'fill') redacts sensitive", async () => {
+    const seen: { op: string; params: any }[] = [];
+    let guardRefuse = false;
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      seen.push({ op: req.op, params: req.params });
+      if (req.op === "snapshot") {
+        b.send(JSON.stringify({
+          id: req.id, ok: true,
+          result: {
+            ...snapResult("https://a.example/checkout", 41),
+            epoch: "ep-501",
+            tree: 'main\n  [1] button "Continue"\n  [2] textbox "Security code"\n  [3] textbox "Password"',
+          },
+        }));
+        return;
+      }
+      if (req.op === "click") {
+        if (guardRefuse && !req.params.confirm) {
+          b.send(JSON.stringify({
+            id: req.id, ok: false,
+            error: '“Continue” submits a payment form, so it was not activated. Ask the user; if they agree, repeat with browser_click({ ref, confirm: true }).',
+          }));
+          return;
+        }
+        b.send(JSON.stringify({
+          id: req.id, ok: true,
+          result: { url: "https://a.example/checkout", tabId: 41, settled: { settledMs: 10, urlChanged: false, unloading: false, reacted: true } },
+        }));
+        return;
+      }
+      if (req.op === "fill") {
+        b.send(JSON.stringify({
+          id: req.id, ok: true,
+          result: { url: "https://a.example/checkout", tabId: 41, sensitive: req.params.ref === 2, value: req.params.ref === 2 ? "[redacted]" : "ok" },
+        }));
+        return;
+      }
+      b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/checkout", tabId: 41 } }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R5A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R5A });
+
+      // 1) find(act:"click") sends confirm: false by default
+      seen.length = 0;
+      const okClick = await call("find", { target: "Continue", act: "click" });
+      expect(okClick.ok).toBe(true);
+      const clickOp = seen.find((o) => o.op === "click");
+      expect(clickOp?.params.confirm).toBe(false);
+
+      // 2) When guard.ts refuses (e.g. payment form submit), find turns it cleanly into a refusal
+      guardRefuse = true;
+      const refused = await call("find", { target: "Continue", act: "click" });
+      expect(refused.ok).toBe(true);
+      expect(refused.text).toContain("Refusing to click");
+      expect(refused.text).toContain("submits a payment form");
+
+      // 3) find(act:"fill") redacts when extension marks sensitive: true OR target/field name is sensitive
+      const fillSens = await call("find", { target: "Security code", act: "fill", value: "987654" });
+      expect(fillSens.ok).toBe(true);
+      expect(fillSens.text).toContain("[redacted]");
+      expect(fillSens.text).not.toContain("987654");
+
+      const fillKw = await call("find", { target: "Password", act: "fill", value: "MySecretPass!" });
+      expect(fillKw.ok).toBe(true);
+      expect(fillKw.text).toContain("[redacted]");
+      expect(fillKw.text).not.toContain("MySecretPass!");
+
+      // 4) browser_fill redacts when r.sensitive === true
+      const directFill = await call("fill", { ref: 2, value: "CVV_4321" });
+      expect(directFill.ok).toBe(true);
+      expect(directFill.text).toContain("[redacted]");
+      expect(directFill.text).not.toContain("CVV_4321");
+    } finally { c.close(); b.close(); await Bun.sleep(40); }
+  });
+
+  test("links, form, scan, wait_for, and html forward expectEpoch; trailing non-batch do step embeds snapshotOpts (1 RT) and wait cancels fast", async () => {
+    const seen: { op: string; params: any }[] = [];
+    const baseTree = 'main\n  [1] button "Go"\n  [2] link "Docs"\n  [3] link "Pricing"\n  [4] link "Blog"\n  [5] link "About"';
+    const nextTree = `${baseTree}\n  "Updated"`;
+    const b = asExtension();
+    await waitOpen(b);
+    b.onmessage = (ev) => {
+      const req = JSON.parse(String(ev.data));
+      if (req.type) return;
+      seen.push({ op: req.op, params: req.params });
+      if (req.op === "snapshot") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { ...snapResult("https://a.example/p", 42), tree: baseTree, epoch: "ep-502" } }));
+        return;
+      }
+      if (req.op === "links") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/p", tabId: 42, total: 0, scoped: true, prefix: "", suffix: "", links: [] } }));
+        return;
+      }
+      if (req.op === "form") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/p", tabId: 42, count: 0, problems: 0, text: "", epoch: "ep-502" } }));
+        return;
+      }
+      if (req.op === "scan") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/p", tabId: 42, count: 0, area: "viewport", tree: "", epoch: "ep-502" } }));
+        return;
+      }
+      if (req.op === "waitFor") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/p", tabId: 42, waitedMs: 5 } }));
+        return;
+      }
+      if (req.op === "html") {
+        b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/p", tabId: 42, offset: 0, returned: 4, total: 4, truncated: false, html: "<p/>" } }));
+        return;
+      }
+      if (req.op === "click") {
+        b.send(JSON.stringify({
+          id: req.id, ok: true,
+          result: {
+            url: "https://a.example/p", tabId: 42,
+            settled: { settledMs: 8, urlChanged: false, unloading: false, reacted: true },
+            snapshot: { url: "https://a.example/p", tabId: 42, count: 5, tree: nextTree, epoch: "ep-503" },
+          },
+        }));
+        return;
+      }
+      b.send(JSON.stringify({ id: req.id, ok: true, result: { url: "https://a.example/p", tabId: 42 } }));
+    };
+    b.send(JSON.stringify({ type: "register", key: KEY_R5A, browser: "firefox", yolo: false }));
+    await Bun.sleep(50);
+    const { c, call } = await openCtl();
+    try {
+      await call("pair", { key: KEY_R5A });
+      expect((await call("snapshot", { interactiveOnly: true })).ok).toBe(true);
+
+      seen.length = 0;
+      await call("links", { ref: 1 });
+      await call("form", { ref: 1 });
+      await call("scan", { ref: 1 });
+      await call("wait_for", { enabled: 1 });
+      await call("html", { ref: 1 });
+      expect(seen.map((o) => o.op)).toEqual(["links", "form", "scan", "waitFor", "html"]);
+      for (const entry of seen) {
+        expect(entry.params.expectEpoch).toBe("ep-502");
+      }
+
+      // Trailing non-batch step (click) embeds snapshotOpts and completes in 1 RT!
+      seen.length = 0;
+      const doRes = await call("do", { steps: [{ click: 1 }] });
+      expect(doRes.ok).toBe(true);
+      expect(seen.map((o) => o.op)).toEqual(["click"]);
+      expect(seen[0].params.snapshotOpts).toBeDefined();
+      expect(doRes.text).toContain('+ "Updated"');
+
+      // browser_do { wait: 4000 } cancels within ~100ms
+      const t0 = performance.now();
+      const waitP = call("do", { steps: [{ wait: 4000 }], finalSnapshot: "none" }, "r5-cancel-wait");
+      await Bun.sleep(60);
+      c.send(JSON.stringify({ type: "cancel", id: "r5-cancel-wait" }));
+      const waitRes = await waitP;
+      const elapsed = performance.now() - t0;
+      expect(waitRes.ok).toBe(false);
+      expect(waitRes.text).toMatch(/cancel/i);
+      expect(elapsed).toBeLessThan(800);
     } finally { c.close(); b.close(); await Bun.sleep(40); }
   });
 });

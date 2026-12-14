@@ -170,7 +170,7 @@ describe("YOLO mode", () => {
     expect(refusal(yolo, "openTab", {}, null)).toBeNull();
   });
   test("cloud metadata hosts are refused even in YOLO mode unless explicitly allowlisted", () => {
-    for (const host of ["169.254.169.254", "169.254.170.2", "metadata.google.internal", "fd00:ec2::254", "[fd00:ec2::254]"]) {
+    for (const host of ["169.254.169.254", "169.254.170.2", "100.100.100.200", "metadata.google.internal", "metadata.goog", "fd00:ec2::254", "[fd00:ec2::254]"]) {
       expect(isMetadataHost(host)).toBe(true);
       expect(siteAllowed(yolo, host)).toBe(false);
       expect(refusal(yolo, "fetch", {}, host)).toMatch(/metadata/i);
@@ -180,17 +180,28 @@ describe("YOLO mode", () => {
     }
     expect(refusal(yolo, "openTab", { url: "http://169.254.169.254/latest/meta-data/" }, null)).toMatch(/metadata/i);
     expect(refusal(yolo, "openTab", { url: "http://metadata.google.internal/computeMetadata/v1/" }, null)).toMatch(/metadata/i);
+    expect(refusal(yolo, "openTab", { url: "http://metadata.goog/computeMetadata/v1/" }, null)).toMatch(/metadata/i);
+    expect(refusal(yolo, "openTab", { url: "http://100.100.100.200/latest/meta-data/" }, null)).toMatch(/metadata/i);
     expect(refusal(yolo, "fetch", {}, hostOf("http://[::ffff:169.254.169.254]/"))).toMatch(/metadata/i);
+    expect(refusal(yolo, "fetch", {}, hostOf("http://[::ffff:100.100.100.200]/"))).toMatch(/metadata/i);
     // Explicitly allowlisting a metadata host permits it.
-    const explicitYolo = { ...yolo, allow: ["169.254.169.254", "metadata.google.internal"] };
+    const explicitYolo = { ...yolo, allow: ["169.254.169.254", "metadata.google.internal", "metadata.goog", "100.100.100.200"] };
     expect(siteAllowed(explicitYolo, "169.254.169.254")).toBe(true);
     expect(refusal(explicitYolo, "fetch", {}, "169.254.169.254")).toBeNull();
     expect(refusal(explicitYolo, "fetch", {}, "metadata.google.internal")).toBeNull();
+    expect(refusal(explicitYolo, "fetch", {}, "metadata.goog")).toBeNull();
+    expect(refusal(explicitYolo, "fetch", {}, "100.100.100.200")).toBeNull();
     // Private/loopback detection for SSRF redirect checks.
-    for (const h of ["localhost", "sub.localhost", "127.0.0.1", "127.1.2.3", "[::1]", "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.1", "169.254.169.254", "0.0.0.0", "[::ffff:7f00:1]"]) {
+    for (const h of [
+      "localhost", "sub.localhost", "127.0.0.1", "127.1.2.3", "[::1]",
+      "10.0.0.1", "100.64.1.2", "100.127.255.254", "[::ffff:100.64.1.2]",
+      "172.16.0.1", "172.31.255.254", "192.168.1.1", "169.254.169.254",
+      "0.0.0.0", "[::ffff:7f00:1]",
+      "nas.local", "svc.internal", "router.lan", "box.home.arpa", "intranet",
+    ]) {
       expect(isPrivateHost(h)).toBe(true);
     }
-    for (const h of ["example.com", "8.8.8.8", "172.32.0.1", "192.169.0.1"]) {
+    for (const h of ["example.com", "8.8.8.8", "100.63.255.254", "100.128.0.1", "172.32.0.1", "192.169.0.1", "[2606:4700:4700::1111]"]) {
       expect(isPrivateHost(h)).toBe(false);
     }
   });

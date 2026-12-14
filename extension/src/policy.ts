@@ -84,7 +84,9 @@ function parseMappedIPv4(bare: string): [number, number, number, number] | null 
 const METADATA_HOSTS = new Set([
   "169.254.169.254",
   "169.254.170.2",
+  "100.100.100.200",
   "metadata.google.internal",
+  "metadata.goog",
   "fd00:ec2::254",
 ]);
 /** Cloud instance metadata hosts — refused even in YOLO mode unless explicitly allowlisted. */
@@ -106,19 +108,30 @@ export function isPrivateHost(host: string | undefined | null): boolean {
   if (!h) return false;
   const bare = stripBrackets(h);
   if (bare === "localhost" || bare.endsWith(".localhost")) return true;
+  if (
+    bare.endsWith(".local") ||
+    bare.endsWith(".internal") ||
+    bare.endsWith(".lan") ||
+    bare === "home.arpa" ||
+    bare.endsWith(".home.arpa")
+  ) return true;
   if (bare === "::1" || bare === "0:0:0:0:0:0:0:1" || bare === "::") return true;
   if (/^(?:fc|fd)[0-9a-f]{0,2}:/i.test(bare) || /^fe[89ab][0-9a-f]:/i.test(bare)) return true;
   const v4 = parseMappedIPv4(bare);
-  if (!v4) return false;
-  const [a, b] = v4;
-  return (
-    a === 127 ||
-    a === 10 ||
-    a === 0 ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 169 && b === 254)
-  );
+  if (v4) {
+    const [a, b] = v4;
+    return (
+      a === 127 ||
+      a === 10 ||
+      a === 0 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 169 && b === 254)
+    );
+  }
+  if (!bare.includes(".") && !bare.includes(":")) return true;
+  return false;
 }
 export function isExplicitlyAllowlisted(s: Settings, host: string | undefined | null): boolean {
   const h = normHost(host);

@@ -658,7 +658,8 @@ export function trimState(tree: string, max = MAX_STATE_CHARS): string {
   let s = lines.join("\n");
   if (s.length <= max) return s;
   s = s.slice(0, max);
-  return s.slice(0, s.lastIndexOf("\n"));
+  const nl = s.lastIndexOf("\n");
+  return nl > 0 ? s.slice(0, nl) : s;
 }
 
 // Exact (role, name) duplicates carry no extra information for the model — the
@@ -818,7 +819,8 @@ export function buildState(inp: Common): { tree: string; cands: Candidate[]; ded
     }
     const { rawValue: _rawValue, ...c } = parsed;
     if (inp.exclude?.has(candKey(c))) continue;
-    const k = candKey(c);
+    const stateSig = c.states?.length ? c.states.slice().sort().join(",") : (c.value === "disabled" ? "disabled" : "");
+    const k = `${candKey(c)}\u0000${stateSig}`;
     if (seen.has(k)) { deduped++; continue; }
     seen.add(k); cands.push(c); out.push(slimTree([c]));
   }
